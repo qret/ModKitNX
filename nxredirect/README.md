@@ -78,6 +78,22 @@ Reports of the diagnostic variants (`src/nxr_logs.hpp`): one new file per game s
 `sd:/switch/ModKitNX/logs/<TitleID>/` — `diag-NNNN.txt` and `gfx-NNNN.txt`, the last 5 of each kind are kept; the
 first line is `TitleID=<16 HEX> BuildID=<40 HEX|?> report=<kind>-<NNNN>`, the time is written inside. Before that
 date the module wrote one file to the card root (`sd:/nxredirect-diag.txt`, `sd:/nxredirect-gfx.txt`).
+
+`diag-NNNN.txt` (variants with `-DNXR_DIAG`, `src/nxr_watch.hpp`): the header, then the first 60 file opens and 24
+romfs mounts in detail (unchanged format), then a **live part** that the module's own thread rewrites in place every
+~2 s (`WriteFile` + `SetFileSize`, no delete or rename): file-open counters, the last 96 events from a lock-free ring
+(the hooks only write to memory: no svc, no locks, no IPC), the modules (base .. end of code), and a **hang watchdog**:
+every ~2 s only the **main** thread is paused for a moment to read its PC/LR and frame-pointer chain (as `module+offset`,
+like an Atmosphère crash report); other game threads (from `nn::os::StartThread`) are not touched at all unless the main
+thread's PC and LR have not changed for 10 s — then a `!!! ПОДОЗРЕНИЕ НА ЗАВИСАНИЕ` block and a snapshot of all threads,
+once per episode and at most every 30 s while it lasts. Threads are sampled with `svcSetThreadActivity` (0x32) + `svcGetThreadContext3` (0x33) from
+the module's thread only; both are in the stock `main.npdm` of the five checked games, no new rights are added. Since
+they are not guaranteed for every game, the module first reads the game's `atmosphere/contents/<TID>/exefs/main.npdm`
+from the card and parses the ACI0/ACID svc masks: no 0x25, 0x32 or 0x33 (or no file) — the watchdog stays off
+(`сторож выключен: …`), the event ring keeps working. A pause that fails to be lifted 8 times is retried at the start of
+every next cycle and reported (`!!! ПАУЗА НЕ СНЯТА`); if the module's thread cannot be created, the header says
+`сторож выключен: поток не создан` and the game goes on.
+Before 29.11.2026 the report stopped after 60 opens.
 Sizes and sha256 are in `romfs/modules/manifest.json` and `romfs/modules/SOURCE.md`.
 
 ---
@@ -113,5 +129,19 @@ bash nxredirect/build-romfs-modules.sh ~/nxr-out autofix                 # од�
 модулем), `plain` (без автоисправления), `diag`, `diag-gfx`, `plain-gfx`, `autofix-diag`, `autofix-diag-gfx`,
 `autofix-diag-earlyfs` (диагностические: отчёт на каждый запуск игры в `sd:/switch/ModKitNX/logs/<TitleID>/` —
 `diag-NNNN.txt` и `gfx-NNNN.txt`, последние 5 каждого вида, первая строка `TitleID=… BuildID=… report=…`, время —
-внутри; `src/nxr_logs.hpp`; в прежних сборках — один файл в корне карты `sd:/nxredirect-diag.txt`). Каждый
+внутри; `src/nxr_logs.hpp`; в прежних сборках — один файл в корне карты `sd:/nxredirect-diag.txt`).
+**Что пишет `diag-NNNN.txt`** (варианты с `-DNXR_DIAG`, `src/nxr_watch.hpp`): шапку, затем первые 60 открытий файлов и
+24 монтирования romfs подробно (формат прежний), затем **живую часть** — её свой поток модуля переписывает по месту
+каждые ~2 с (`WriteFile` + `SetFileSize`, без удаления и переименования): счётчики открытий, последние 96 событий
+кольца (хуки пишут только в память, без svc, замков и IPC), модули (база .. конец кода) и **сторож зависания**: каждые
+~2 с на мгновение на паузу ставится только **главный** поток — его PC/LR и цепочка кадров («модуль+смещение», как в
+отчёте Atmosphère); остальные потоки игры (из `nn::os::StartThread`) не трогаются вовсе, пока PC и LR главного не
+простоят 10 с — тогда блок `!!! ПОДОЗРЕНИЕ НА ЗАВИСАНИЕ` и снимок всех потоков, раз на эпизод и не чаще раза в 30 с,
+пока он длится. Выборка —
+`svcSetThreadActivity` (0x32) + `svcGetThreadContext3` (0x33) только из своего потока; оба есть в родном `main.npdm`
+пяти проверенных игр, новых прав модуль не просит. У всех игр они не гарантированы, поэтому модуль сначала читает
+`atmosphere/contents/<TID>/exefs/main.npdm` игры с карты и разбирает маски svc в ACI0/ACID: нет 0x25, 0x32 или 0x33
+(или нет файла) — сторож выключен («сторож выключен: …»), кольцо событий работает. Паузу, не снятую за 8 попыток,
+модуль снимает в начале каждого следующего цикла и пишет «!!! ПАУЗА НЕ СНЯТА»; поток модуля не создался — в шапке
+«сторож выключен: поток не создан», игра идёт дальше. До 29.11.2026 отчёт останавливался на 60 открытиях. Каждый
 лежит в `romfs/modules/<вариант>/subsdk`; размеры и sha256 — в `romfs/modules/manifest.json` и `SOURCE.md`.

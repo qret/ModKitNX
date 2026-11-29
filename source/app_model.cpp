@@ -409,13 +409,30 @@ ApplyView Model::apply(const GameDetails& d, const std::function<void(size_t, si
     plat::ScopedNoSleep noSleep;  // не уснуть посреди записи 80 МБ
     plat::ExefsMount mount;
     const bool open = openExefs(d, mount);
-    ApplyView v = bridge::applyPending(ctxFor(d.row, open), progress);
+    bridge::SdkProbe swapped;
+    ApplyView v = bridge::applyPending(ctxFor(d.row, open), progress, &swapped);
     mount.close();
-    // Любой исход (и частичная запись при ошибке): проверка этой игры — заново при следующем показе.
-    (void)bridge::dropGameCheck(d.row.tid);
-    {
-        std::lock_guard<std::mutex> lock(sdkMtx_);
-        sdkScanned_ = false;  // подмена sdk меняет картину — пересканировать при следующем показе
+    // Кэш проверки игры (game/<TID>.json) и список найденных sdk операцию переживают (29.11.2026): операция пишет
+    // только в atmosphere/contents/<TID>, а в кэше игры — сторона игры (exefs по пути program NCA) и стороны sdk по
+    // sha256; папки sdk операция не трогает. Раньше здесь кэш игры сбрасывался и sdk пересканировались — вход в ту
+    // же игру после операции снова открывал exefs и читал всё (секунды). Квитанция и наше в папке игры — живьём.
+    // Подмена легла: её отпечаток и опознание — сразу в games.json (файл тот же, что в плане, — без чтения целиком).
+    if (swapped.isNso) {
+        mk::Env e = env();
+        const std::string path = swapPathFor(d.row.id);
+        try {
+            const C::FileStamp stamp = C::stamp_file(e, path, plat::fileMtime);
+            std::lock_guard<std::mutex> lock(g_gamesMtx);
+            loadGamesCacheLocked();
+            auto it = g_games.games.find(d.row.tid);
+            if (it != g_games.games.end()) {
+                it->second.swap = C::SwapInfo{stamp, swapped.isNnSdk, swapped.isNnSdk ? swapped.mwVersion : "",
+                                              swapped.sha256};
+                saveGamesCacheLocked();
+            }
+        } catch (const std::exception& ex) {
+            MK_LOG("model: swap stamp %s: %s", path.c_str(), ex.what());   // кэш — только ускорение
+        }
     }
     return v;
 }

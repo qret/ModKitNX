@@ -95,6 +95,8 @@ DiagSummary parseDiag(const std::string& text) {
         else if (startsWith(l, "TitleID (svcGetInfo ProgramId) =")) r.tid = after(l, "TitleID (svcGetInfo ProgramId) =");
         else if (startsWith(l, "путь мода на SD:")) r.modPath = after(l, "путь мода на SD:");
         else if (startsWith(l, "всего модулей найдено:")) modules = std::atoi(after(l, "всего модулей найдено:").c_str());
+        // Модуль монтирует карту под своим именем "nxrsd" (прежние отчёты — "sd"): иначе этап всегда пуст.
+        else if (startsWith(l, "MountSdCard(\"nxrsd\") =")) mount = after(l, "MountSdCard(\"nxrsd\") =");
         else if (startsWith(l, "MountSdCard(\"sd\") =")) mount = after(l, "MountSdCard(\"sd\") =");
         else if (startsWith(l, "проба открытия папки мода ")) {
             const std::string rest = l.substr(std::strlen("проба открытия папки мода "));

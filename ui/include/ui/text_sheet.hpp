@@ -49,6 +49,14 @@ struct TextSheet {
 // Открыть экран поверх текущего.
 void openTextSheet(TextSheet sheet);
 
+// Прокрутка текста без фокуса внутри — для экранов «текст сверху, кнопки закреплены внизу» (этот экран, экран
+// операции): рамка не фокусируется и сама к кнопкам не прокручивается (ScrollingFrame borealis прокручивает к виду в
+// фокусе — кнопка в конце длинного текста уводила экран вниз, текст сверху срезан; фото оператора 29.11.2026).
+// owner — экран, на котором правый стик прокручивает текст (когда он сверху стека).
+brls::ScrollingFrame* makeTextScroller(brls::Activity* owner);
+// Вверх/вниз крестовиной и левым стиком, L/R — на страницу: действия на root (предок кнопок), скрытые подсказки.
+void bindScrollKeys(brls::View* root, brls::ScrollingFrame* scroller);
+
 // Строки текста по «\n» (пустые строки отбрасываются) — для SheetBlock::lines.
 std::vector<std::string> splitLines(const std::string& text);
 

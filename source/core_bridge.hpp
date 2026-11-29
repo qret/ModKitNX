@@ -35,7 +35,7 @@ bool identifySdk(const std::string& path, SdkProbe& out);
 struct CheckKeys {
     std::string key;          // признак содержимого игры (plat::contentKeyOf); пусто — кэш не читается и не пишется
     std::string fw, ams;      // прошивка и Atmosphère — от них зависит, как открывается exefs
-    bool useCache = true;     // false — мимо кэша (Y «Обновить», после операции); свежий результат перезаписывает кэш
+    bool useCache = true;     // false — мимо кэша (Y «Обновить»); свежий результат перезаписывает кэш
 };
 
 // Проверка игры для экрана (ТОЛЬКО показ; план и запись кэш не читают). Квитанция — живьём; ZBIC, своя sdk игры и
@@ -47,9 +47,11 @@ struct CheckKeys {
 void checkGame(const GameCtx& g, const CheckKeys& k, const std::function<bool(plat::ExefsReport&)>& openExefs,
                const std::string& swapPath, const std::string& swapSha,
                const std::vector<std::pair<std::string, std::string>>& candidates, app::GameDetails& d);
-// Сбросить кэш проверки игры (после любой операции с ней). false — файл не убрался (будет промах по app/ключу
-// только при их смене; запись в журнал).
-bool dropGameCheck(const std::string& tid);
+// Кэш проверки игры ОПЕРАЦИЮ ПЕРЕЖИВАЕТ (29.11.2026): в нём только сторона игры — exefs, открытая по пути program
+// NCA (Code FS или сырой NCA; LayeredFS из atmosphere/contents/<TID> её не подменяет): ZBIC игры, ModuleId, импорты,
+// своя sdk, стороны sdk по sha256. Операция меняет только atmosphere/contents/<TID> (квитанция, exefs/sdk, subsdkN,
+// main.npdm, несжатые файлы) — это читается живьём: квитанция, «ZBIC снят нами» (по ModuleId из кэша), подмена (по
+// отпечатку файла и sha256).
 // «Сбросить кэш»: стороны sdk в памяти моста.
 void clearMemoryCache();
 
@@ -63,7 +65,10 @@ app::PlanView makePlan(app::OpKind op, const GameCtx& g, const std::string& modP
                        bool unpackZbic, bool debugBuild);
 
 using ProgressFn = std::function<void(size_t index, size_t total, const app::PlanItem& item)>;
-app::ApplyView applyPending(const GameCtx& g, const ProgressFn& progress);
+// swapped (необязательно): запись прошла без замечаний и положила подмену sdk — какой файл лёг в exefs/sdk (опознан
+// при плане; исполнитель сверяет, что лёг байт в байт). Модель кладёт это в кэш показа подмены (games.json), чтобы
+// страница игры после операции не читала только что записанный файл целиком. Иначе swapped->isNso = false.
+app::ApplyView applyPending(const GameCtx& g, const ProgressFn& progress, SdkProbe* swapped = nullptr);
 
 // «Собрать логи для отправки» (mk::logs): отчёты diag/gfx игры, последний отчёт Atmosphère о падении, паспорт,
 // квитанция -> sdmc:/switch/<APP>/logs/<Игра> v<версия>/ и .zip рядом. write=false — только список (предпросмотр).

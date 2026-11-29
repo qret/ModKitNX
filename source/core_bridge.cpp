@@ -123,6 +123,7 @@ struct Pending {
     uint64_t tid = 0;
     mk::Plan plan;
     std::optional<mk::SdkFile> swapAfter;   // подмена sdk после установки — план строится заново после записи
+    std::optional<mk::SdkFile> swapFile;    // какой файл ляжет в exefs/sdk (одна подмена или подмена после установки)
 };
 Pending g_pending;
 
@@ -268,19 +269,6 @@ std::map<std::string, mk::ForecastSdk> g_sides;
 void clearMemoryCache() {
     std::lock_guard<std::mutex> lock(g_sideMtx);
     g_sides.clear();
-}
-
-bool dropGameCheck(const std::string& tid) {
-    mk::Env e = env();
-    const std::string p = checkPathFor(tid);
-    try {
-        if (!e.fs.is_file(p)) return true;
-        e.fs.remove_file(p);   // файл кэша приложения (не данные пользователя): проверится заново
-        return true;
-    } catch (const std::exception& ex) {
-        MK_LOG("bridge: game check cache %s not dropped: %s", p.c_str(), ex.what());
-        return false;
-    }
 }
 
 void checkGame(const GameCtx& g0, const CheckKeys& k, const std::function<bool(plat::ExefsReport&)>& openExefs,
@@ -511,6 +499,7 @@ app::PlanView makePlan(app::OpKind op, const GameCtx& g, const std::string& modP
                     const mk::Plan sp = mk::plan_swap_sdk(e, kDest, g.tid, *f);
                     addLines(v, sp);
                     next.swapAfter = *f;
+                    next.swapFile = *f;
                 }
                 break;
             }
@@ -526,6 +515,7 @@ app::PlanView makePlan(app::OpKind op, const GameCtx& g, const std::string& modP
                 const mk::Plan p = mk::plan_swap_sdk(e, kDest, g.tid, *f);
                 addLines(v, p);
                 next.plan = p;
+                next.swapFile = *f;
                 break;
             }
             case app::OpKind::SdkUnswap: {
@@ -550,7 +540,8 @@ app::PlanView makePlan(app::OpKind op, const GameCtx& g, const std::string& modP
     return v;
 }
 
-app::ApplyView applyPending(const GameCtx& g, const ProgressFn& progress) {
+app::ApplyView applyPending(const GameCtx& g, const ProgressFn& progress, SdkProbe* swapped) {
+    if (swapped) *swapped = SdkProbe{};
     app::ApplyView v;
     v.logPath = plat::log::currentPath();
     Pending p;
@@ -608,6 +599,14 @@ app::ApplyView applyPending(const GameCtx& g, const ProgressFn& progress) {
     }
     const std::string receipt = mk::path_join(mk::title_dir_of(kDest, g.tid), mk::kReceiptName);
     if (e.fs.is_file(receipt)) v.receiptPath = receipt;
+    // Подмена легла без замечаний исполнителя («лёг НЕ байт в байт» — в problems): в exefs/sdk ровно файл плана.
+    if (swapped && v.ok && v.problems.empty() && p.swapFile) {
+        swapped->isNso = true;
+        swapped->isNnSdk = p.swapFile->nnsdk;
+        swapped->moduleName = p.swapFile->module_name;
+        swapped->sha256 = p.swapFile->sha256;
+        if (p.swapFile->version) swapped->mwVersion = mk::version_text(*p.swapFile->version);
+    }
     MK_LOG("bridge: apply tid=%s ok=%d lines=%zu", g.tid.c_str(), v.ok, v.done.size());
     return v;
 }

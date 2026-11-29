@@ -115,6 +115,8 @@
         "choice_sub_both": "in both folders (shown once)",
         "recommended": "recommended",
         "other_build": "same version, other build",
+        "list_show_all": "Show all sdk ({0})",
+        "list_collapse": "Collapse the list",
         "none_found": "No sdk found. Put nnSdk files into {0} (or {1}). Any file names.",
         "btn_swap": "Swap sdk",
         "btn_unswap": "Remove sdk swap",

@@ -149,6 +149,15 @@
 #endif
 
 /*
+ * «Где игра встала» (только -DNXR_DIAG): кольцо последних событий без замков,
+ * первый журнал, таблица потоков и решение сторожа «стоит / идёт». Чистая часть —
+ * nxr_watch.hpp (хост-тест hosttest/watch_test.cpp); поток отчёта — diag::Watch ниже.
+ */
+#ifdef NXR_DIAG
+#  include "nxr_watch.hpp"
+#endif
+
+/*
  * Диагностика ГРАФИЧЕСКОГО пути (чёрный экран Well Dweller на подменённой sdk).
  * Ключ сборки -DNXR_DIAG_GFX; без него ни одного байта этого файла в модуле нет,
  * и обычная сборка совпадает с прежней по всему исполняемому содержимому —
@@ -663,8 +672,15 @@ namespace {
         /* Строка времени ещё не записана: дописать, когда игра запустит nn::time. */
         std::atomic<bool>       g_TimePending { false };
 
-        /* Сколько путей OpenFile записать. Дальше файл закрывается. */
+        /*
+         * Сколько путей OpenFile записать ПОДРОБНО (прежний формат строк «#N …»).
+         * Раньше на этом файл закрывался — и всё, что было после меню, отчёт не
+         * видел (The Long Dark). Теперь дальше идёт «живая часть»: последние
+         * события из кольца и сторож, переписываются каждые ~2 с (diag::Watch).
+         */
         constexpr int MaxLoggedPaths = 60;
+        /* Сколько монтирований romfs записать подробно (они редки). */
+        constexpr int MaxLoggedMounts = 24;
 
         /*
          * Манглинг функций записи в nnSdk. Проверено разбором .dynsym модуля `sdk`
@@ -676,19 +692,27 @@ namespace {
         constexpr char SymWriteFile[]  = "_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE";
         constexpr char SymFlushFile[]  = "_ZN2nn2fs9FlushFileENS0_10FileHandleE";
         constexpr char SymCloseFile[]  = "_ZN2nn2fs9CloseFileENS0_10FileHandleE";
+        /* Перезапись живой части: файл не удаляется и не переименовывается (на
+           FAT/exFAT переименование поверх файла отказывает — FS_EXISTS, N-12),
+           а пишется по месту и обрезается до новой длины. Есть в 19.3.13 и 20.5.6. */
+        constexpr char SymSetFileSize[] = "_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl";
+        /* ReadFile(size_t* прочитано, FileHandle, s64, void*, size_t): есть в 19.3.13 и 20.5.6. */
+        constexpr char SymReadFile[]    = "_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm";
 
-        using CreateFileFn = Result (*)(char const*, s64);
-        using DeleteFileFn = Result (*)(char const*);
-        using WriteFileFn  = Result (*)(nn::fs::FileHandle, s64, void const*, u64,
-                                        nn::fs::WriteOption const&);
-        using FlushFileFn  = Result (*)(nn::fs::FileHandle);
-        using CloseFileFn  = void   (*)(nn::fs::FileHandle);
+        using CreateFileFn  = Result (*)(char const*, s64);
+        using DeleteFileFn  = Result (*)(char const*);
+        using WriteFileFn   = Result (*)(nn::fs::FileHandle, s64, void const*, u64,
+                                         nn::fs::WriteOption const&);
+        using FlushFileFn   = Result (*)(nn::fs::FileHandle);
+        using CloseFileFn   = void   (*)(nn::fs::FileHandle);
+        using SetFileSizeFn = Result (*)(nn::fs::FileHandle, s64);
 
-        CreateFileFn g_CreateFile = nullptr;
-        DeleteFileFn g_DeleteFile = nullptr;
-        WriteFileFn  g_WriteFile  = nullptr;
-        FlushFileFn  g_FlushFile  = nullptr;
-        CloseFileFn  g_CloseFile  = nullptr;
+        CreateFileFn  g_CreateFile  = nullptr;
+        DeleteFileFn  g_DeleteFile  = nullptr;
+        WriteFileFn   g_WriteFile   = nullptr;
+        FlushFileFn   g_FlushFile   = nullptr;
+        CloseFileFn   g_CloseFile   = nullptr;
+        SetFileSizeFn g_SetFileSize = nullptr;
         /* Оригинал OpenFile: берём ДО установки хука, чтобы не попасть в себя же. */
         OpenFileFn   g_OpenFile   = nullptr;
 
@@ -772,67 +796,92 @@ namespace {
         s64                g_Offset = 0;
         std::atomic<bool>  g_Open   { false };
         std::atomic<int>   g_Count  { 0 };
-        /* OpenFile игра зовёт из нескольких потоков — запись в отчёт под замком. */
-        std::atomic_flag   g_Lock   {};
+        std::atomic<int>   g_MountCount { 0 };
 
         /*
-         * РАННИЕ СОБЫТИЯ. Хук OpenFile стоит с самого начала nnMain, а писать в
-         * файл нельзя, пока не открыт затвор ФС (nxr_fsgate.hpp). Поэтому всё,
-         * что случилось раньше, копится здесь и выливается в отчёт первым делом.
-         * Буфер маленький: ранних обращений единицы (у Well Dweller — ни одного,
-         * у SiN Reloaded — ровно одно, то самое, которым затвор и открывается).
+         * ПИСАТЕЛЬ В ФАЙЛ — ВСЕГДА ОДИН. Раньше строки писали хуки из потоков
+         * игры под спин-замком (std::atomic_flag и пустой цикл), а держатель замка
+         * делал под ним IPC WriteFile. Планировщик Horizon строго приоритетный:
+         * поток повыше, крутящийся на том же ядре, не дал бы держателю доделать
+         * запись — вечная инверсия приоритетов (гипотеза Г2 разбора The Long Dark).
+         * Теперь хуки в файл не пишут вовсе — только в кольцо и первый журнал
+         * (nxr_watch.hpp, без замков). Файл пишут по очереди и без пересечения:
+         * сначала шапка (Begin, из потока, открывшего затвор ФС), потом — только
+         * поток отчёта diag::Watch, который создаётся ПОСЛЕ шапки. Замок не нужен:
+         * делить файл не с кем, ждать некого.
          */
-        constexpr int MaxEarly     = 24;
-        constexpr int EarlyPathMax = 192;
-        nxr::EarlyLog<MaxEarly, EarlyPathMax> g_Early {};
+
+        /*
+         * События хуков. Кольцо — последние 128 (что было перед зависанием);
+         * первый журнал — первые 60 открытий и 24 монтирования подробно, как
+         * раньше. Ранние обращения (до затвора ФС) — тоже в кольцо: прежний
+         * буфер nxr::EarlyLog писался под тем же спин-замком.
+         */
+        constexpr std::size_t RingSize = 128;
+        nxr::watch::Ring<RingSize>                                   g_Ring {};
+        nxr::watch::FirstLog<MaxLoggedPaths + MaxLoggedMounts>       g_First {};
+        nxr::watch::Threads<64>                                      g_Threads {};
+
+        /* nn::os игры: геттеры без svc (sdk 19.3.13 и 20.5.6: GetCurrentThread —
+           mrs tpidrro_el0 + ldr [x8,#0x1f8]; GetThreadId — ldr [x0,#0x1b8];
+           GetThreadNamePointer — ldr [x0,#0x1a0]). Ищутся в хуке nnMain. */
+        using GetCurrentThreadFn     = void* (*)();
+        using GetThreadIdFn          = u64 (*)(const void*);
+        using GetThreadNamePointerFn = const char* (*)(const void*);
+        GetCurrentThreadFn     g_GetCurrentThread     = nullptr;
+        GetThreadIdFn          g_GetThreadId          = nullptr;
+        GetThreadNamePointerFn g_GetThreadNamePointer = nullptr;
+
+        /* Тики ядра: чтение регистра, без вызовов (можно в хуке). */
+        inline u64 NowTicks() {
+            u64 v;
+            __asm__ __volatile__("mrs %0, cntpct_el0" : "=r"(v));
+            return v;
+        }
+
+        inline u64 CurrentThreadPtr() {
+            return g_GetCurrentThread != nullptr
+                ? reinterpret_cast<u64>(g_GetCurrentThread()) : 0;
+        }
+
+        /* Хук StartThread и хук nnMain: только запомнить указатель. */
+        void NoteThread(void* type) {
+            g_Threads.Add(reinterpret_cast<u64>(type));
+        }
 
         void NoteEarly(const char* path, int mode) {
-            while (g_Lock.test_and_set(std::memory_order_acquire)) {
+            g_Ring.Push([&](nxr::watch::Event& e) {
+                e = nxr::watch::Event {};
+                e.tick   = NowTicks();
+                e.thread = CurrentThreadPtr();
+                e.kind   = nxr::watch::KindEarly;
+                e.mode   = mode;
+                e.truncated = nxr::watch::CopyPath(e.path, path) ? 1 : 0;
+            });
+        }
+
+        /* Писатель один (см. выше), поэтому без замка. */
+        bool WriteAt(s64 offset, const char* data, size_t len, bool flush) {
+            if (len == 0) {
+                return true;
             }
-            g_Early.Add(path, mode);
-            g_Lock.clear(std::memory_order_release);
+            if (g_WriteFile == nullptr || !g_Open.load(std::memory_order_acquire)) {
+                return false;
+            }
+            const nn::fs::WriteOption opt = nn::fs::WriteOption::CreateOption(
+                flush ? static_cast<int>(nn::fs::WriteOptionFlag_Flush) : 0);
+            return R_SUCCEEDED(g_WriteFile(g_Handle, offset, data, len, opt));
         }
 
         void WriteRaw(const char* data, size_t len) {
-            if (len == 0 || g_WriteFile == nullptr) {
-                return;
+            if (WriteAt(g_Offset, data, len, true)) {
+                g_Offset += static_cast<s64>(len);
             }
-            if (!g_Open.load(std::memory_order_acquire)) {
-                return;
-            }
-
-            while (g_Lock.test_and_set(std::memory_order_acquire)) {
-                /* ждём: записей всего несколько десятков, спор короткий */
-            }
-            /* Перепроверяем под замком: файл мог закрыться между проверкой и захватом. */
-            if (g_Open.load(std::memory_order_relaxed)) {
-                const nn::fs::WriteOption opt =
-                    nn::fs::WriteOption::CreateOption(nn::fs::WriteOptionFlag_Flush);
-                if (R_SUCCEEDED(g_WriteFile(g_Handle, g_Offset, data, len, opt))) {
-                    g_Offset += static_cast<s64>(len);
-                }
-            }
-            g_Lock.clear(std::memory_order_release);
         }
 
         void WriteLine(Line& line) {
             line.End();
             WriteRaw(line.m_Buf, line.m_Len);
-        }
-
-        void CloseReport() {
-            while (g_Lock.test_and_set(std::memory_order_acquire)) {
-            }
-            if (g_Open.load(std::memory_order_relaxed)) {
-                g_Open.store(false, std::memory_order_relaxed);
-                if (g_FlushFile != nullptr) {
-                    g_FlushFile(g_Handle);
-                }
-                if (g_CloseFile != nullptr) {
-                    g_CloseFile(g_Handle);
-                }
-            }
-            g_Lock.clear(std::memory_order_release);
         }
 
         /*
@@ -1083,117 +1132,732 @@ namespace {
              * Слив ранних событий: то, что игра успела открыть, пока затвор был
              * закрыт. Эти вызовы прошли в оригинал БЕЗ подмены — так и написано.
              */
-            line.Reset();
-            line.Add("--- ранние обращения к OpenFile (до открытия затвора, подмены не было): ");
-            line.AddDec(static_cast<u32>(g_Early.Count()));
-            if (g_Early.Dropped() != 0) {
-                line.Add(", не поместилось в буфер ");
-                line.AddDec(static_cast<u32>(g_Early.Dropped()));
-            }
-            line.Add(" ---");
-            WriteLine(line);
-            for (int i = 0; i < g_Early.Count(); ++i) {
+            /* Ранние события лежат в кольце (KindEarly); к этому моменту их
+               единицы, кольцо (128) их не перезаписало — иначе видно в счётчике. */
+            {
+                const u64 head = g_Ring.Head();
+                u32 early = 0, lost = 0;
+                nxr::watch::Event e;
+                for (u64 i = g_Ring.Oldest(head); i < head; ++i) {
+                    if (!g_Ring.Read(i, &e)) {
+                        ++lost;
+                    } else if (e.kind == nxr::watch::KindEarly) {
+                        ++early;
+                    }
+                }
                 line.Reset();
-                line.Add("ранний #");
-                line.AddDec(static_cast<u32>(i) + 1);
-                line.Add("  mode=");
-                line.AddHex(static_cast<u32>(g_Early.At(i).m_Mode));
-                line.Add(" ");
-                line.Add(g_Early.At(i).m_Path);
+                line.Add("--- ранние обращения к OpenFile (до открытия затвора, подмены не было): ");
+                line.AddDec(early);
+                if (lost != 0 || g_Ring.Oldest(head) != 0) {
+                    line.Add(", не прочитано из кольца ");
+                    line.AddDec(lost + static_cast<u32>(g_Ring.Oldest(head)));
+                }
+                line.Add(" ---");
                 WriteLine(line);
+                u32 k = 0;
+                for (u64 i = g_Ring.Oldest(head); i < head; ++i) {
+                    if (!g_Ring.Read(i, &e) || e.kind != nxr::watch::KindEarly) {
+                        continue;
+                    }
+                    line.Reset();
+                    line.Add("ранний #");
+                    line.AddDec(++k);
+                    line.Add("  mode=");
+                    line.AddHex(static_cast<u32>(e.mode));
+                    line.Add(" ");
+                    line.Add(e.path);
+                    WriteLine(line);
+                }
             }
-            g_Early.Clear();
 
             line.Reset();
             line.Add("--- пути, которые игра открывает через nn::fs::OpenFile (первые ");
             line.AddDec(MaxLoggedPaths);
-            line.Add(") ---");
+            line.Add(" подробно; дальше — живая часть в конце отчёта) ---");
             WriteLine(line);
         }
 
         /*
-         * Запись одного обращения к OpenFile.
+         * Запись одного обращения к OpenFile — из ХУКА, в потоке игры.
          * sdPath != nullptr означает, что путь имел префикс "имя:/" и мы пробовали
          * открыть вариант с SD; result — что вернула эта попытка.
+         * Ни svc, ни IPC, ни замков: событие ложится в кольцо (последние 128), а
+         * первые 60 — ещё и в первый журнал; в файл их переносит поток отчёта.
+         * Урок 1.0.7 (К28): внутри перехвата ядро может отказать в svc.
          */
         void LogOpen(const char* path, const char* sdPath, Result result,
                      int mode, nxr::SkipReason reason) {
-            if (!g_Open.load(std::memory_order_acquire)) {
-                return;
+            const u32 n = static_cast<u32>(g_Count.fetch_add(1, std::memory_order_relaxed)) + 1;
+            const u64 tick = NowTicks();
+            const u64 thread = CurrentThreadPtr();
+            auto fill = [&](nxr::watch::Event& e) {
+                e = nxr::watch::Event {};
+                e.tick       = tick;
+                e.thread     = thread;
+                e.number     = n;
+                e.kind       = nxr::watch::KindOpen;
+                e.mode       = mode;
+                e.redirected = sdPath != nullptr ? 1 : 0;
+                e.result     = sdPath != nullptr ? static_cast<u32>(result) : 0;
+                e.reason     = static_cast<u8>(reason);
+                e.truncated  = nxr::watch::CopyPath(e.path, path) ? 1 : 0;
+            };
+            g_Ring.Push(fill);
+            if (n <= static_cast<u32>(MaxLoggedPaths)) {
+                g_First.Put(fill);
             }
-
-            /* Время не записано в шапке — пробуем сейчас: игра могла уже
-               запустить nn::time. Пишет ровно один поток (exchange). */
-            if (g_TimePending.load(std::memory_order_acquire) &&
-                g_TimePending.exchange(false, std::memory_order_acq_rel)) {
-                if (!WriteTimeLine(true)) {
-                    g_TimePending.store(true, std::memory_order_release);
-                }
-            }
-
-            const int n = g_Count.fetch_add(1, std::memory_order_relaxed);
-            if (n >= MaxLoggedPaths) {
-                if (n == MaxLoggedPaths) {
-                    Line tail;
-                    tail.Add("--- собрано ");
-                    tail.AddDec(MaxLoggedPaths);
-                    tail.Add(" путей, дальше не пишем; отчёт закрыт ---");
-                    WriteLine(tail);
-                    CloseReport();
-                }
-                return;
-            }
-
-            Line line;
-            line.Add("#");
-            line.AddDec(static_cast<u32>(n) + 1);
-            line.Add(sdPath != nullptr ? "  подменено ДА  " : "  подменено НЕТ ");
-            /* Режим открытия: по нему сразу видно, чтение это или запись. */
-            line.Add("mode=");
-            line.AddHex(static_cast<u32>(mode));
-            line.Add(nxr::IsRedirectableMode(mode) ? "(Read) " : "(НЕ Read) ");
-            line.Add(path != nullptr ? path : "(nullptr)");
-            if (sdPath != nullptr) {
-                line.Add("  ->  ");
-                line.Add(sdPath);
-                if (R_SUCCEEDED(result)) {
-                    line.Add("  = успех, файл взят с SD");
-                } else {
-                    line.Add("  = ошибка ");
-                    line.AddHex(result);
-                    line.Add(", отдан оригинал из romfs; причина: ");
-                    line.Add(nxr::SkipReasonText(nxr::SkipReason::NotOnSd));
-                }
-            } else {
-                /* Почему подмены не было: блэклист, режим, отсутствие префикса… */
-                line.Add("  = причина: ");
-                line.Add(nxr::SkipReasonText(reason));
-            }
-            WriteLine(line);
         }
 
         /*
          * Событие монтирования romfs: MountRom/Unmount и что стало с
-         * реестром. Пишется, только если отчёт уже открыт; всё, что было раньше,
-         * видно в начале отчёта списком узнанных точек.
+         * реестром. Тоже из хука — тоже только в память (кольцо и первые 24).
          */
         void LogMount(const char* what, const char* name, Result result, bool remembered) {
-            if (!g_Open.load(std::memory_order_acquire)) {
+            const bool unmount = what != nullptr && what[0] == 'U';
+            const u64 tick = NowTicks();
+            const u64 thread = CurrentThreadPtr();
+            auto fill = [&](nxr::watch::Event& e) {
+                e = nxr::watch::Event {};
+                e.tick       = tick;
+                e.thread     = thread;
+                e.kind       = unmount ? nxr::watch::KindUnmount : nxr::watch::KindMount;
+                e.result     = static_cast<u32>(result);
+                e.remembered = remembered ? 1 : 0;
+                e.truncated  = nxr::watch::CopyPath(e.path, name) ? 1 : 0;
+            };
+            g_Ring.Push(fill);
+            if (g_MountCount.fetch_add(1, std::memory_order_relaxed) < MaxLoggedMounts) {
+                g_First.Put(fill);
+            }
+        }
+
+        /*
+         * ===================== ПОТОК ОТЧЁТА И СТОРОЖ =====================
+         * Свой поток модуля (nn::os::CreateThread игры), заводится в Run после
+         * шапки — то есть после открытия затвора ФС (nxr_fsgate.hpp). Раз в
+         * ~2 с он:
+         *   1. переносит в файл готовые строки первого журнала (первые 60 открытий
+         *      и 24 монтирования — прежний подробный формат) и строку времени;
+         *   2. выбирает PC/LR/fp ГЛАВНОГО потока игры: пауза
+         *      (svcSetThreadActivity 0x32) -> svcGetThreadContext3 (0x33) -> снова
+         *      в работу; пока поток стоит на паузе — только чтение его стека
+         *      (цепочка кадров по fp, в пределах области стека). Остальные потоки —
+         *      так же, но только при подозрении на зависание: раз на эпизод и не
+         *      чаще раза в 30 с (nxr::watch::FullSnap); в норме их не трогаем;
+         *   3. переписывает «живую часть» в конце файла целиком: по месту
+         *      (WriteFile) и обрезка до новой длины (SetFileSize), без удаления и
+         *      переименования файла.
+         * svc этого потока — 0x06, 0x0B, 0x25, 0x32, 0x33: все в правах игры из
+         * коробки (main.npdm The Long Dark, Trails, SiN, TotK, Well Dweller — по
+         * npdm_syscalls.py), новых прав модуль не просит. Звать их можно только
+         * здесь, в своём потоке, — не в хуках (урок 1.0.7, К28).
+         * Отказ любой ступени игру не роняет: строка «сторож выключен: …».
+         */
+        constexpr int    MaxThreads     = 64;
+        constexpr int    MaxFrames      = 12;
+        constexpr int    ThreadTypeScan = 0x1C0;   /* поле дескриптора ищется в первых 0x1C0 байт */
+        constexpr s64    PeriodNs       = 2'000'000'000;
+        constexpr size_t LiveSize       = 0x10000; /* живая часть — до 64 КБ */
+        constexpr int    RingShown      = 96;      /* событий кольца в живой части */
+        /* Приоритет nn::os (0 — высший, 31 — низший, 16 — обычный игры): выше
+           обычного, чтобы поток не голодал за крутящимся в цикле потоком игры; он
+           спит почти всё время, работа — миллисекунды раз в 2 с. */
+        constexpr int    WatchPriority  = 10;
+
+        using CreateThreadFn  = Result (*)(void*, void (*)(void*), void*, void*, size_t, int);
+        using StartThreadFn   = void   (*)(void*);
+        using SetThreadNameFn = void   (*)(void*, const char*);
+
+        alignas(0x1000) u8 g_WatchStack[0x10000];
+        alignas(16)     u8 g_WatchThread[0x400];   /* nn::os::ThreadType (0x1C0) с запасом */
+        char               g_Live[LiveSize];
+
+        struct ThreadInfo {
+            nxr::watch::Track track;
+            u64  tid;
+            u64  sp;
+            u32  handle;
+            u32  resumeFails;    /* циклов, в которых пауза так и не снята */
+            bool stuckPaused;    /* все 8 попыток снять паузу провалились */
+            u32  pauseFails;
+            int  frames;
+            u64  frame[MaxFrames];
+            char name[32];
+            bool alive;
+            bool sampled;
+        };
+        ThreadInfo        g_Info[MaxThreads];
+        bool              g_Alive[MaxThreads];
+        nxr::watch::Track g_Tracks[MaxThreads];
+
+        nxr::watch::Modules<32> g_Mods {};
+        nxr::watch::Hang        g_Hang {};
+        nxr::watch::FullSnap    g_Full {};
+        u64                     g_Pauses = 0;     /* пауз потоков игры за запуск */
+        u32                     g_ResumeLate = 0; /* пауз, снятых только в следующем цикле */
+        nxr::watch::SvcRights   g_Rights {};
+        alignas(8) unsigned char g_NpdmBuf[0x4000];
+        u64         g_SelfBase    = 0;
+        u64         g_SelfTid     = 0;
+        u64         g_StartTick   = 0;
+        int         g_HandleOff   = -1;      /* -1 — не искали, -2 — не нашли */
+        const char* g_WatchOff    = nullptr; /* почему сторож выключен */
+        u32         g_Snapshot    = 0;
+        u64         g_PrevOpens   = 0;
+        u64         g_PrevRing    = 0;
+        size_t      g_FirstDone   = 0;
+        int         g_FirstOpens  = 0;
+        bool        g_FirstTail   = false;
+        size_t      g_LivePrevLen = 0;
+
+        /* Область памяти, где лежит [addr, addr+len): читаема и целиком внутри. */
+        bool Readable(u64 addr, u64 len, u64* regionEnd = nullptr) {
+            MemoryInfo info {};
+            u32 pageInfo = 0;
+            if (R_FAILED(svcQueryMemory(&info, &pageInfo, addr))) {
+                return false;
+            }
+            if (info.type == MemType_Unmapped || (info.perm & Perm_R) == 0) {
+                return false;
+            }
+            const u64 end = info.addr + info.size;
+            if (addr < info.addr || addr + len > end || addr + len < addr) {
+                return false;
+            }
+            if (regionEnd != nullptr) {
+                *regionEnd = end;
+            }
+            return true;
+        }
+
+        /* Модули: база, конец кода (первая область модуля — r-x), имя из rodata. */
+        void RefreshModules() {
+            g_Mods.Clear();
+            nxr::ForEachModule(g_MemQuery, [&](u64 base, const nxr::Dyn*) {
+                MemoryInfo info {};
+                u32 pageInfo = 0;
+                u64 end = base + 1;
+                if (R_SUCCEEDED(svcQueryMemory(&info, &pageInfo, base))) {
+                    end = info.addr + info.size;
+                }
+                const char* name = nullptr;
+                u32 len = nxr::autofix::ModuleNameAt(g_MemQuery, base, &name);
+                if (base == g_SelfBase) {
+                    name = "nxredirect";
+                    len  = 10;
+                }
+                g_Mods.Add(base, end, name, len);
+                return false;
+            });
+        }
+
+        /* Поле дескриптора потока в ThreadType — один раз, по главному потоку. */
+        bool HandleOffsetKnown() {
+            if (g_HandleOff >= 0) {
+                return true;
+            }
+            if (g_HandleOff == -2) {
+                return false;
+            }
+            g_HandleOff = -2;
+            const u64 main = g_Threads.At(0);
+            if (main == 0 || g_GetThreadId == nullptr || !Readable(main, ThreadTypeScan)) {
+                g_WatchOff = "не найден главный поток или nn::os::GetThreadId";
+                return false;
+            }
+            const u64 want = g_GetThreadId(reinterpret_cast<const void*>(main));
+            const int off = nxr::watch::FindHandleOffset(
+                reinterpret_cast<const unsigned char*>(main), ThreadTypeScan, want,
+                [](u32 h, u64* id) { return R_SUCCEEDED(svcGetThreadId(id, h)); });
+            if (off < 0) {
+                g_WatchOff = "в nn::os::ThreadType не нашлось дескриптора потока (самопроверка svcGetThreadId)";
+                return false;
+            }
+            g_HandleOff = off;
+            return true;
+        }
+
+        void CopyThreadName(ThreadInfo& t, u64 type) {
+            t.name[0] = '\0';
+            if (g_GetThreadNamePointer == nullptr) {
                 return;
             }
-            Line line;
-            line.Add(what);
-            line.Add("(\"");
-            line.Add(name != nullptr ? name : "(nullptr)");
-            line.Add("\") = ");
-            if (R_SUCCEEDED(result)) {
-                line.Add("успех");
-            } else {
-                line.Add("ошибка ");
-                line.AddHex(result);
+            const char* p = g_GetThreadNamePointer(reinterpret_cast<const void*>(type));
+            u64 end = 0;
+            if (p == nullptr || !Readable(reinterpret_cast<u64>(p), 1, &end)) {
+                return;
             }
-            line.Add(remembered ? "; имя в реестре romfs игры" : "; имя НЕ в реестре");
-            WriteLine(line);
+            size_t n = 0;
+            while (n + 1 < sizeof(t.name) && reinterpret_cast<u64>(p + n) < end) {
+                const unsigned char c = static_cast<unsigned char>(p[n]);
+                if (c == 0) {
+                    break;
+                }
+                t.name[n++] = (c < 0x20 || c == '"') ? '?' : static_cast<char>(c);
+            }
+            t.name[n] = '\0';
+        }
+
+        /* Одна выборка потока i. Пауза — самый короткий отрезок: контекст и
+           чтение стека, никаких IPC и замков, затем сразу Runnable. */
+        void SampleThread(int i, u64 now) {
+            ThreadInfo& t = g_Info[i];
+            if (t.stuckPaused) {
+                t.sampled = false;   /* пауза не снята — новых не ставим */
+                return;
+            }
+            t.sampled = false;
+            const u64 type = g_Threads.At(static_cast<size_t>(i));
+            if (type == 0 || !Readable(type, ThreadTypeScan)) {
+                t.alive = false;
+                return;
+            }
+            const u64 tid = g_GetThreadId(reinterpret_cast<const void*>(type));
+            u32 h = 0;
+            __builtin_memcpy(&h, reinterpret_cast<const u8*>(type) + g_HandleOff, 4);
+            u64 kid = 0;
+            if (tid == 0 || tid == g_SelfTid || R_FAILED(svcGetThreadId(&kid, h)) || kid != tid) {
+                t.alive = false;   /* поток завершился, ThreadType чужой или это мы */
+                return;
+            }
+            if (t.tid != tid) {
+                t = ThreadInfo {};
+                g_Tracks[i] = nxr::watch::Track {};
+                t.tid = tid;
+            }
+            t.alive = true;
+            CopyThreadName(t, type);
+
+            if (R_FAILED(svcSetThreadActivity(h, true))) {
+                ++t.pauseFails;
+                return;
+            }
+            ++g_Pauses;
+            ThreadContext ctx {};
+            const Result rc = svcGetThreadContext3(&ctx, h);
+            u64 frames[MaxFrames];
+            int nf = 0;
+            if (R_SUCCEEDED(rc)) {
+                u64 hi = 0;
+                if (Readable(ctx.sp, 16, &hi)) {
+                    nf = nxr::watch::WalkFrames(
+                        [](u64 a, u64* v) { *v = *reinterpret_cast<const volatile u64*>(a); return true; },
+                        ctx.fp, ctx.sp, hi, frames, MaxFrames);
+                }
+            }
+            /* Обратно в работу — обязательно; отказ повторяем. Все 8 попыток
+               провалились — поток запомнен, снова пробуем в начале следующего
+               цикла, до любой новой паузы (ResumeStuck). */
+            bool resumed = false;
+            for (int k = 0; k < 8; ++k) {
+                if (R_SUCCEEDED(svcSetThreadActivity(h, false))) {
+                    resumed = true;
+                    break;
+                }
+                svcSleepThread(100'000);
+            }
+            t.handle = h;
+            if (!resumed) {
+                t.stuckPaused = true;
+                ++t.resumeFails;
+            }
+            if (R_FAILED(rc)) {
+                ++t.pauseFails;
+                return;
+            }
+            nxr::watch::Sample(g_Tracks[i], ctx.pc.x, ctx.lr, now);
+            t.track = g_Tracks[i];
+            t.sp = ctx.sp;
+            t.frames = nf;
+            for (int k = 0; k < nf; ++k) {
+                t.frame[k] = frames[k];
+            }
+            t.sampled = true;
+        }
+
+        /* Первый журнал -> файл (готовый префикс), строка времени. */
+        void FlushFixed() {
+            Line line;
+            if (g_TimePending.load(std::memory_order_acquire)) {
+                if (WriteTimeLine(true)) {
+                    g_TimePending.store(false, std::memory_order_release);
+                }
+            }
+            while (g_FirstDone < g_First.Capacity && g_First.Ready(g_FirstDone)) {
+                const nxr::watch::Event& e = g_First.At(g_FirstDone);
+                line.Reset();
+                nxr::logs::Out o(line.m_Buf, LineBufferSize - 2);
+                if (e.kind == nxr::watch::KindOpen) {
+                    char sd[PathBufferSize];
+                    const char* sdp = nullptr;
+                    nxr::SkipReason why = nxr::SkipReason::None;
+                    if (e.redirected && !e.truncated &&
+                        BuildSdPathWhy(sd, sizeof(sd), e.path, &why)) {
+                        sdp = sd;
+                    }
+                    nxr::watch::FormatOpenDetailed(o, e, sdp);
+                    ++g_FirstOpens;
+                } else {
+                    nxr::watch::FormatMount(o, e);
+                }
+                line.m_Len = o.m_Len;
+                WriteLine(line);
+                ++g_FirstDone;
+            }
+            if (!g_FirstTail && g_FirstOpens >= MaxLoggedPaths) {
+                g_FirstTail = true;
+                line.Reset();
+                line.Add("--- первые ");
+                line.AddDec(MaxLoggedPaths);
+                line.Add(" путей записаны подробно; дальше — последние события в живой части ниже ---");
+                WriteLine(line);
+            }
+        }
+
+        void AddThreadLine(nxr::logs::Out& o, int i, bool withFrames) {
+            const ThreadInfo& t = g_Info[i];
+            o.Add(i == 0 ? "  главный " : "  п");
+            if (i != 0) {
+                o.Dec(static_cast<u64>(i));
+                o.Ch(' ');
+            }
+            o.Ch('"');
+            o.Add(t.name);
+            o.Add("\" tid=");
+            nxr::watch::AddHex(o, t.tid);
+            if (!t.sampled) {
+                o.Add("  выборка не удалась (отказов паузы/контекста: ");
+                o.Dec(t.pauseFails);
+                o.Add(")\r\n");
+                return;
+            }
+            o.Add("  PC=");
+            nxr::watch::AddAddr(o, g_Mods, t.track.pc);
+            o.Add("  LR=");
+            nxr::watch::AddAddr(o, g_Mods, t.track.lr);
+            o.Add("  SP=");
+            nxr::watch::AddHex(o, t.sp);
+            o.Add("  стоит ");
+            nxr::watch::AddSeconds(o, nxr::watch::StillTicks(t.track));
+            o.Add(" с\r\n");
+            if (withFrames && t.frames > 0) {
+                o.Add("      кадры (адреса возврата по fp): ");
+                for (int k = 0; k < t.frames; ++k) {
+                    if (k != 0) {
+                        o.Add(" <- ");
+                    }
+                    nxr::watch::AddAddr(o, g_Mods, t.frame[k]);
+                }
+                o.Add("\r\n");
+            }
+        }
+
+        /* Живая часть целиком в g_Live. */
+        size_t ComposeLive(u64 now, nxr::watch::State st, size_t nThreads) {
+            nxr::logs::Out o(g_Live, LiveSize);
+            o.Add("--- ЖИВАЯ ЧАСТЬ: поток отчёта переписывает её каждые ~2 с; на момент "
+                  "зависания здесь — последнее состояние ---\r\n");
+            o.Add("снимок #");
+            o.Dec(++g_Snapshot);
+            o.Add("; с начала отчёта +");
+            nxr::watch::AddSeconds(o, now - g_StartTick);
+            o.Add(" с; с включения консоли ");
+            nxr::logs::AddUptime(o, now);
+            o.Add("; часы: ");
+            {
+                nxr::logs::Out c(o.m_Buf + o.m_Len, o.m_Cap - o.m_Len);
+                if (g_Clock.Format(c)) {
+                    o.m_Len += c.m_Len;
+                } else {
+                    o.Add("нет (nn::time игрой не запущен)");
+                }
+            }
+            o.Add("\r\n");
+
+            const u64 opens = static_cast<u64>(g_Count.load(std::memory_order_relaxed));
+            const u64 head  = g_Ring.Head();
+            o.Add("открытий файлов всего: ");
+            o.Dec(opens);
+            o.Add(" (+");
+            o.Dec(opens - g_PrevOpens);
+            o.Add(" за снимок); событий в кольце всего: ");
+            o.Dec(head);
+            o.Add(" (+");
+            o.Dec(head - g_PrevRing);
+            if (g_Ring.m_Dropped.load(std::memory_order_relaxed) != 0) {
+                o.Add(", пропущено писателем: ");
+                o.Dec(g_Ring.m_Dropped.load(std::memory_order_relaxed));
+            }
+            o.Add("); потоков игры в таблице: ");
+            o.Dec(nThreads);
+            if (g_Threads.m_Dropped.load(std::memory_order_relaxed) != 0) {
+                o.Add(" (не поместилось: ");
+                o.Dec(g_Threads.m_Dropped.load(std::memory_order_relaxed));
+                o.Ch(')');
+            }
+            o.Add("\r\n");
+            g_PrevOpens = opens;
+            g_PrevRing  = head;
+
+            /* Решение сторожа. */
+            if (g_WatchOff != nullptr) {
+                o.Add("сторож выключен: ");
+                o.Add(g_WatchOff);
+                o.Add("\r\n");
+            } else if (st == nxr::watch::State::Suspect) {
+                const nxr::watch::Track& m = g_Info[0].track;
+                o.Add("!!! ПОДОЗРЕНИЕ НА ЗАВИСАНИЕ: главный поток не продвигается ");
+                nxr::watch::AddSeconds(o, nxr::watch::StillTicks(m));
+                o.Add(" с (PC и LR те же с +");
+                nxr::watch::AddSeconds(o, g_Hang.since >= g_StartTick ? g_Hang.since - g_StartTick : 0);
+                o.Add(" с от начала отчёта)\r\n!!! открытий файлов за это время: ");
+                o.Dec(opens - g_Hang.opensAt);
+                o.Add("; все потоки стоят: ");
+                {
+                    bool known = g_Full.taken >= 2;
+                    for (size_t i = 0; known && i < nThreads && i < static_cast<size_t>(MaxThreads); ++i) {
+                        known = !g_Alive[i] || g_Tracks[i].samples >= 2;
+                    }
+                    o.Add(!known ? "пока неизвестно (нужен второй снимок через 30 с)"
+                                 : nxr::watch::AllStuck(g_Tracks, g_Alive, nThreads) ? "да" : "нет");
+                }
+                o.Add("; где стоит главный: PC=");
+                nxr::watch::AddAddr(o, g_Mods, m.pc);
+                o.Add(" LR=");
+                nxr::watch::AddAddr(o, g_Mods, m.lr);
+                o.Add("\r\n");
+            } else if (st == nxr::watch::State::Running) {
+                o.Add("сторож: главный поток идёт (PC/LR сменились ");
+                nxr::watch::AddSeconds(o, nxr::watch::StillTicks(g_Info[0].track));
+                o.Add(" с назад; подозрение — от 10 с без изменений)\r\n");
+            } else {
+                o.Add("сторож: главный поток ещё не выбран\r\n");
+            }
+            if (g_Hang.episodes != 0) {
+                o.Add("эпизодов подозрения за запуск: ");
+                o.Dec(g_Hang.episodes);
+                if (!g_Hang.active || g_Hang.episodes > 1) {
+                    o.Add("; последний закрытый закончился на +");
+                    nxr::watch::AddSeconds(o, g_Hang.lastEnd >= g_StartTick ? g_Hang.lastEnd - g_StartTick : 0);
+                    o.Add(" с, длился ");
+                    nxr::watch::AddSeconds(o, g_Hang.lastLen);
+                    o.Add(" с (долгая загрузка выглядит так же)");
+                }
+                o.Add("\r\n");
+            }
+
+            o.Add("--- модули (база .. конец кода; адреса ниже — «модуль+смещение», как в отчёте Atmosphère) ---\r\n");
+            for (int k = 0; k < g_Mods.n; ++k) {
+                o.Add("  ");
+                o.Add(g_Mods.m[k].name);
+                o.Ch(' ');
+                nxr::watch::AddHex(o, g_Mods.m[k].base);
+                o.Add(" .. ");
+                nxr::watch::AddHex(o, g_Mods.m[k].end);
+                o.Add("\r\n");
+            }
+
+            if (g_WatchOff == nullptr) {
+                o.Add("--- главный поток (на паузу каждые ~2 с ставится только он; PC и LR — где он "
+                      "сейчас; «стоит» — сколько они не менялись) ---\r\n");
+                if (g_Info[0].alive) {
+                    AddThreadLine(o, 0, true);
+                }
+                o.Add("пауз потоков игры за запуск: ");
+                o.Dec(g_Pauses);
+                o.Add("; снимков всех потоков: ");
+                o.Dec(g_Full.taken);
+                o.Add(" (только при подозрении на зависание)");
+                if (g_ResumeLate != 0) {
+                    o.Add("; пауз, снятых только в следующем цикле: ");
+                    o.Dec(g_ResumeLate);
+                }
+                o.Add("\r\n");
+                for (int k = 0; k < MaxThreads; ++k) {
+                    if (g_Info[k].stuckPaused) {
+                        o.Add("!!! ПАУЗА НЕ СНЯТА: ");
+                        o.Add(k == 0 ? "главный" : "п");
+                        if (k != 0) {
+                            o.Dec(static_cast<u64>(k));
+                        }
+                        o.Add(" tid=");
+                        nxr::watch::AddHex(o, g_Info[k].tid);
+                        o.Add(" — svcSetThreadActivity(Runnable) отказал ");
+                        o.Dec(g_Info[k].resumeFails);
+                        o.Add(" раз(а), повтор в каждом цикле\r\n");
+                    }
+                }
+                if (g_Full.taken != 0) {
+                    o.Add("--- все потоки игры: снимок на +");
+                    nxr::watch::AddSeconds(o, g_Full.last >= g_StartTick ? g_Full.last - g_StartTick : 0);
+                    o.Add(" с (эпизод подозрения ");
+                    o.Dec(g_Full.episode);
+                    o.Add("; «стоит» — между снимками) ---\r\n");
+                    for (size_t i = 1; i < nThreads && i < static_cast<size_t>(MaxThreads); ++i) {
+                        if (g_Info[i].alive) {
+                            AddThreadLine(o, static_cast<int>(i), true);
+                        }
+                    }
+                }
+            }
+
+            o.Add("--- последние события (кольцо; старые сверху; «п» — номер потока выше) ---\r\n");
+            {
+                const u64 first  = head > static_cast<u64>(RingShown) ? head - RingShown : 0;
+                const u64 oldest = g_Ring.Oldest(head);
+                u32 lost = 0;
+                nxr::watch::Event e;
+                for (u64 i = first > oldest ? first : oldest; i < head; ++i) {
+                    if (!g_Ring.Read(i, &e)) {
+                        ++lost;
+                        continue;
+                    }
+                    nxr::watch::FormatShort(o, e, g_StartTick, g_Threads.IndexOf(e.thread));
+                    o.Add("\r\n");
+                }
+                if (lost != 0) {
+                    o.Add("  (не прочитано — перезаписано во время чтения: ");
+                    o.Dec(lost);
+                    o.Add(")\r\n");
+                }
+            }
+            o.Add("--- конец живой части ---\r\n");
+            return o.m_Len;
+        }
+
+        /* Пауза, которую не удалось снять в прошлом цикле, — снимаем первой. */
+        void ResumeStuck() {
+            for (int i = 0; i < MaxThreads; ++i) {
+                ThreadInfo& t = g_Info[i];
+                if (!t.stuckPaused) {
+                    continue;
+                }
+                if (R_SUCCEEDED(svcSetThreadActivity(t.handle, false))) {
+                    t.stuckPaused = false;
+                    ++g_ResumeLate;
+                } else {
+                    ++t.resumeFails;
+                }
+            }
+        }
+
+        void Cycle() {
+            if (g_WatchOff == nullptr) {
+                ResumeStuck();
+            }
+            FlushFixed();
+
+            const u64 now = NowTicks();
+            if (g_Snapshot % 5 == 0) {
+                RefreshModules();
+            }
+            const size_t nThreads = g_Threads.Count();
+            nxr::watch::State st = nxr::watch::State::Unknown;
+            if (g_WatchOff == nullptr && HandleOffsetKnown() && nThreads != 0) {
+                /* В норме — пауза ОДНОГО потока, главного: признак «стоит». */
+                SampleThread(0, now);
+                g_Alive[0] = g_Info[0].alive && g_Info[0].sampled;
+                st = g_Hang.Update(g_Alive[0], g_Info[0].track,
+                                   static_cast<u64>(g_Count.load(std::memory_order_relaxed)));
+                /* Все остальные — только при подозрении, раз на эпизод и не чаще
+                   раза в 30 с, пока он длится (nxr::watch::FullSnap). */
+                if (g_Full.Want(st, g_Hang, now)) {
+                    for (size_t i = 1; i < nThreads && i < static_cast<size_t>(MaxThreads); ++i) {
+                        SampleThread(static_cast<int>(i), now);
+                        g_Alive[i] = g_Info[i].alive && g_Info[i].sampled;
+                    }
+                    g_Full.Taken(g_Hang, now);
+                }
+            }
+
+            size_t len = ComposeLive(now, st, nThreads);
+            /* Без SetFileSize хвост прежнего снимка забиваем пробелами. */
+            if (g_SetFileSize == nullptr && len < g_LivePrevLen) {
+                const size_t to = g_LivePrevLen < LiveSize ? g_LivePrevLen : LiveSize;
+                for (size_t k = len; k < to; ++k) {
+                    g_Live[k] = ' ';
+                }
+                len = to;
+            }
+            if (WriteAt(g_Offset, g_Live, len, false)) {
+                if (g_SetFileSize != nullptr) {
+                    g_SetFileSize(g_Handle, g_Offset + static_cast<s64>(len));
+                }
+                g_LivePrevLen = len;
+            }
+            if (g_FlushFile != nullptr) {
+                g_FlushFile(g_Handle);
+            }
+        }
+
+        void WatchMain(void*) {
+            if (g_GetThreadId != nullptr) {
+                g_SelfTid = g_GetThreadId(g_WatchThread);
+            }
+            for (;;) {
+                Cycle();
+                svcSleepThread(PeriodNs);
+            }
+        }
+
+        /*
+         * Права игры на svc из её main.npdm на карте (наш, его модуль ставит всегда
+         * вместе с собой; без него родной из exefs недоступен). После затвора ФС:
+         * зовётся из Run. Разбор — nxr::watch::ParseNpdmSvc (хост-тест).
+         */
+        bool ReadSvcRights() {
+            using ReadFileFn = Result (*)(u64*, nn::fs::FileHandle, s64, void*, u64);
+            const auto readFile = reinterpret_cast<ReadFileFn>(FindSymbolAnywhere(SymReadFile));
+            char path[PathBufferSize];
+            if (readFile == nullptr || g_OpenFile == nullptr || g_CloseFile == nullptr ||
+                nxr::watch::MainNpdmPath(path, sizeof(path), g_SdPrefix, g_SdPrefixLen) == 0) {
+                return false;
+            }
+            nn::fs::FileHandle h {};
+            if (R_FAILED(g_OpenFile(&h, path, nn::fs::OpenMode_Read))) {
+                return false;
+            }
+            u64 got = 0;
+            const Result rc = readFile(&got, h, 0, g_NpdmBuf, sizeof(g_NpdmBuf));
+            g_CloseFile(h);
+            if (R_FAILED(rc) || got == 0) {
+                return false;
+            }
+            return nxr::watch::ParseNpdmSvc(g_NpdmBuf, static_cast<size_t>(got), &g_Rights);
+        }
+
+        /* nullptr — поток пошёл; иначе — почему нет (строка в шапке отчёта). */
+        const char* StartWatch() {
+            const auto create  = reinterpret_cast<CreateThreadFn>(FindSymbolAnywhere(
+                "_ZN2nn2os12CreateThreadEPNS0_10ThreadTypeEPFvPvES3_S3_mi"));
+            const auto start   = reinterpret_cast<StartThreadFn>(FindSymbolAnywhere(
+                "_ZN2nn2os11StartThreadEPNS0_10ThreadTypeE"));
+            const auto setName = reinterpret_cast<SetThreadNameFn>(FindSymbolAnywhere(
+                "_ZN2nn2os13SetThreadNameEPNS0_10ThreadTypeEPKc"));
+            if (create == nullptr || start == nullptr) {
+                return "сторож выключен: поток не создан (нет nn::os::CreateThread/StartThread); "
+                       "живой части не будет";
+            }
+            if (!ReadSvcRights()) {
+                g_WatchOff = "не прочитан main.npdm игры (atmosphere/contents/<TID>/exefs/main.npdm) — "
+                             "права на svc 0x32/0x33 не проверить, паузы потоков не ставим";
+            } else if (!g_Rights.Has(0x25) || !g_Rights.Has(0x32) || !g_Rights.Has(0x33)) {
+                g_WatchOff = "у игры нет прав на svc 0x32/0x33 (или 0x25) в main.npdm — паузы потоков не ставим";
+            } else if (g_GetThreadId == nullptr || g_GetCurrentThread == nullptr) {
+                g_WatchOff = "нет nn::os::GetThreadId/GetCurrentThread";
+            }
+            g_SelfBase    = nxr::autofix::ModuleBaseOf(g_MemQuery, reinterpret_cast<u64>(&WatchMain));
+            g_SetFileSize = reinterpret_cast<SetFileSizeFn>(FindSymbolAnywhere(SymSetFileSize));
+            if (R_FAILED(create(g_WatchThread, &WatchMain, nullptr, g_WatchStack,
+                                sizeof(g_WatchStack), WatchPriority))) {
+                return "сторож выключен: поток не создан (nn::os::CreateThread вернул ошибку); "
+                       "живой части не будет";
+            }
+            if (setName != nullptr) {
+                setName(g_WatchThread, "nxr-watch");
+            }
+            start(g_WatchThread);
+            return nullptr;
         }
 
         /*
@@ -1266,11 +1930,23 @@ namespace {
                 Die(Crash_NoReportFile);
             }
 
+            g_StartTick = NowTicks();
             Begin(nnMainAddr, openFile, mountSd, mountResult);
 
             /*
+             * Дальше файл пишет только поток отчёта (diag::Watch): шапка уже
+             * записана, значит, делить файл не с кем. Не завёлся — строка в
+             * отчёт; это последняя запись из этого потока.
+             */
+            const char* watchFail = StartWatch();
+            if (watchFail != nullptr) {
+                Line line;
+                WriteText(line, watchFail);
+            }
+
+            /*
              * Путь мода не собрался — отчёт об этом уже записан, поэтому не падаем
-             * сразу, а даём отчёту закрыться на следующих OpenFile. Но сам факт
+             * сразу, а даём отчёту и его живой части идти дальше. Но сам факт
              * отмечаем в отчёте выше, а код аварии остаётся на случай, когда отчёта
              * нет вовсе (см. exl_main).
              */
@@ -1709,6 +2385,47 @@ void ApplyRoFix() {
 
 #endif
 
+#ifdef NXR_DIAG
+/*
+ * nn::os::StartThread — только отладочная сборка: какие потоки есть у игры, чтобы
+ * сторож (diag::Watch) мог посмотреть, где они стоят. Тело — одна запись
+ * указателя в таблицу (nxr_watch.hpp, Threads): ни svc, ни замков, ни чтения
+ * имени. Трамплин — один (бюджет: nxr_gfx.hpp, HooksOutsideGfx).
+ */
+HOOK_DEFINE_TRAMPOLINE(StartThreadHook) {
+
+    static void Callback(void* thread) {
+        diag::NoteThread(thread);
+        Orig(thread);
+    }
+
+};
+
+/*
+ * Из хука nnMain, в ГЛАВНОМ потоке игры, до её кода: геттеры nn::os, главный
+ * поток в ячейку 0 таблицы, перехват StartThread. nn::fs не трогается.
+ */
+void InstallThreadWatch() {
+    diag::g_GetThreadId = reinterpret_cast<diag::GetThreadIdFn>(
+        FindSymbolAnywhere("_ZN2nn2os11GetThreadIdEPKNS0_10ThreadTypeE"));
+    diag::g_GetThreadNamePointer = reinterpret_cast<diag::GetThreadNamePointerFn>(
+        FindSymbolAnywhere("_ZN2nn2os20GetThreadNamePointerEPKNS0_10ThreadTypeE"));
+    const auto current = reinterpret_cast<diag::GetCurrentThreadFn>(
+        FindSymbolAnywhere("_ZN2nn2os16GetCurrentThreadEv"));
+    /* Ячейка 0 — главный поток. Не узнали его — перехват не ставим: иначе
+       ячейку 0 занял бы первый же поток из StartThread и считался бы главным. */
+    void* const main = current != nullptr ? current() : nullptr;
+    if (main == nullptr || diag::g_Threads.Add(reinterpret_cast<u64>(main)) != 0) {
+        return;
+    }
+    diag::g_GetCurrentThread = current;
+    const uintptr_t start = FindSymbolAnywhere("_ZN2nn2os11StartThreadEPNS0_10ThreadTypeE");
+    if (start != 0) {
+        StartThreadHook::InstallAtPtr(start);
+    }
+}
+#endif
+
 /*
  * Хук точки входа игры. К этому моменту загружены и проинициализированы все модули,
  * включая `sdk`, поэтому адреса функций nnSdk уже можно найти по символу.
@@ -1742,6 +2459,12 @@ HOOK_DEFINE_TRAMPOLINE(NnMainHook) {
         /* Будет ли игра звать SetAllocator — видно по импортам её модулей. */
         g_GameCallsSetAllocator =
             nxr::HasImportAnywhere(g_MemQuery, SymSetAllocator);
+
+#ifdef NXR_DIAG
+        /* Потоки игры для сторожа — до хука OpenFile: его события уже несут
+           указатель потока (nn::os::GetCurrentThread, без svc). */
+        InstallThreadWatch();
+#endif
 
         if (openFile != 0 && mountSd != 0 && !g_EarlyHookInstalled) {
             g_MountSdCard = reinterpret_cast<MountSdCardFn>(mountSd);
@@ -1817,11 +2540,6 @@ extern "C" void exl_main(void* x0, void* x1) {
 
     /* Готовим окружение для хуков (JIT-область под трамплины). */
     exl::hook::Initialize();
-
-#ifdef NXR_DIAG
-    /* Буфер ранних событий: контрольное слово ставится здесь, до любых хуков. */
-    diag::g_Early.Init();
-#endif
 
     /*
      * TitleID спрашиваем у ЯДРА, а не жёстко вписываем и не подставляем скриптом

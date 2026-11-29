@@ -88,3 +88,14 @@ add_executable(symbol_names_tests symbol_names_tests.cpp)
 target_include_directories(symbol_names_tests PRIVATE ${REPO}/source)
 target_compile_options(symbol_names_tests PRIVATE -Wall -Wextra)
 add_test(NAME symbol_names COMMAND symbol_names_tests)
+
+# Мост к ядру (source/core_bridge.cpp) с подставной платформой (bridge_shim.cpp, <switch.h> из preview/shim):
+# кэш проверки игры переживает операцию — после подмены sdk страница игры не открывает и не читает exefs.
+add_executable(bridge_tests bridge_tests.cpp bridge_shim.cpp ${REPO}/source/core_bridge.cpp
+  ${REPO}/platform/src/log.cpp ${REPO}/platform/src/paths.cpp ${REPO}/platform/src/app_config.cpp
+  ${REPO}/platform/src/diag_report.cpp)
+target_include_directories(bridge_tests PRIVATE ${REPO}/preview/shim ${REPO}/platform/include ${REPO}/source)
+target_compile_definitions(bridge_tests PRIVATE APP_NAME="${APP_NAME}" APP_VERSION="${APP_VERSION}")
+target_compile_options(bridge_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(bridge_tests PRIVATE mkhost)
+add_test(NAME bridge COMMAND bridge_tests)

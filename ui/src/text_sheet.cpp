@@ -80,8 +80,7 @@ public:
     brls::View* createContentView() override {
         auto* root = makeColumn();
 
-        auto* scroller = new TextScroller(this);
-        scroller->setGrow(1.0f);
+        auto* scroller = makeTextScroller(this);
         auto* body = makeColumn();
         body->setId("body");
         body->setPadding(16, 50, 24, 50);
@@ -119,22 +118,7 @@ public:
         root->addView(bar);
 
         // Вверх/вниз крестовиной и левым стиком — прокрутка (кнопки стоят в ряд, им нужны только влево/вправо).
-        root->registerAction("", brls::ControllerButton::BUTTON_NAV_UP, [scroller](brls::View*) {
-            scroller->scrollBy(-kStep);
-            return true;
-        }, true, true);
-        root->registerAction("", brls::ControllerButton::BUTTON_NAV_DOWN, [scroller](brls::View*) {
-            scroller->scrollBy(kStep);
-            return true;
-        }, true, true);
-        root->registerAction("", brls::ControllerButton::BUTTON_LB, [scroller](brls::View*) {
-            scroller->scrollBy(-scroller->page());
-            return true;
-        }, true, true);
-        root->registerAction("", brls::ControllerButton::BUTTON_RB, [scroller](brls::View*) {
-            scroller->scrollBy(scroller->page());
-            return true;
-        }, true, true);
+        bindScrollKeys(root, scroller);
 
         auto* frame = new brls::AppletFrame(root);
         frame->setTitle(sheet_.title);
@@ -162,6 +146,32 @@ std::vector<std::string> splitLines(const std::string& text) {
 }
 
 void openTextSheet(TextSheet sheet) { brls::Application::pushActivity(new TextSheetActivity(std::move(sheet))); }
+
+brls::ScrollingFrame* makeTextScroller(brls::Activity* owner) {
+    auto* s = new TextScroller(owner);
+    s->setGrow(1.0f);
+    return s;
+}
+
+void bindScrollKeys(brls::View* root, brls::ScrollingFrame* frame) {
+    auto* scroller = static_cast<TextScroller*>(frame);   // только рамки из makeTextScroller
+    root->registerAction("", brls::ControllerButton::BUTTON_NAV_UP, [scroller](brls::View*) {
+        scroller->scrollBy(-kStep);
+        return true;
+    }, true, true);
+    root->registerAction("", brls::ControllerButton::BUTTON_NAV_DOWN, [scroller](brls::View*) {
+        scroller->scrollBy(kStep);
+        return true;
+    }, true, true);
+    root->registerAction("", brls::ControllerButton::BUTTON_LB, [scroller](brls::View*) {
+        scroller->scrollBy(-scroller->page());
+        return true;
+    }, true, true);
+    root->registerAction("", brls::ControllerButton::BUTTON_RB, [scroller](brls::View*) {
+        scroller->scrollBy(scroller->page());
+        return true;
+    }, true, true);
+}
 
 brls::Dialog* makeShortDialog(const std::string& text) {
     brls::Style style = brls::Application::getStyle();

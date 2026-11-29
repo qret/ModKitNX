@@ -53,6 +53,9 @@ private:
     // «Отчёт отладки», «Собрать логи» — по mk::app::decideGameActions; перестраиваются при выборе sdk, мода и флажка.
     void refreshActions();
     mk::app::GameActionsInput actionsInput() const;
+    // Строки выбора sdk: видны и ловят фокус только когда выбор показан (decideGameActions) и — при свёрнутом
+    // списке — только выбранная строка. Переключатель «Показать все sdk (N)» / «Свернуть список» — при sdk > 2.
+    void applySdkRows();
     void startOperation(mk::app::OpKind op, bool withSdk = true);   // withSdk = false — без подмены sdk
     std::string selectedSdkPath() const;
     std::string selectedModPath() const;
@@ -67,7 +70,10 @@ private:
     int sdkChoice_ = -1;   // -1 — «не подменять»
     int modChoice_ = -1;   // -1 — «без мода»
     bool debug_ = false;   // «Отладочная сборка»: ставить диагностический вариант модуля
-    std::vector<ChoiceRow*> sdkRows_;
+    std::vector<ChoiceRow*> sdkRows_;     // [0] — «Не подменять», [i + 1] — sdk_[i]
+    brls::Button* sdkToggle_ = nullptr;   // «Показать все sdk (N)» / «Свернуть список» (только при sdk > 2)
+    bool sdkListOpen_ = false;            // список sdk развёрнут (по умолчанию свёрнут до выбранной строки)
+    bool sdkChoiceShown_ = false;         // выбор sdk показан (последнее решение decideGameActions)
     std::vector<ChoiceRow*> modRows_;
     brls::Box* fixesBox_ = nullptr;
     brls::Box* sdkButtons_ = nullptr;   // «Подменить sdk» / «Удалить подмену» в блоке sdk

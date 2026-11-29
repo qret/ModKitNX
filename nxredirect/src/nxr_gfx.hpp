@@ -461,8 +461,10 @@ namespace gfx {
      * Ещё +3: nn::fs::MountRom (без кеша и с кешем) и nn::fs::Unmount —
      * модуль сам узнаёт имя точки romfs игры (nxr::RomMounts, nxr_path.hpp).
      * Ещё +1: внутренний поиск символа nn::ro старой sdk (nxr_rofix.hpp, Biped 2).
+     * Ещё +1: nn::os::StartThread — потоки игры для сторожа зависания
+     * (nxr_watch.hpp; только -DNXR_DIAG, но считаем всегда: так проще и с запасом).
      */
-    constexpr int HooksOutsideGfx = 7;
+    constexpr int HooksOutsideGfx = 8;
 
     /* ------------------------------------------------------------------ */
     /* ЦЕЛИ УЗКОЙ ПРОБЫ БЛОКИРОВОК (ШАГ-8)                                */

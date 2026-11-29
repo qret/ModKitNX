@@ -4,8 +4,9 @@
 
 | Файл | Что |
 |---|---|
-| `CMakeLists.txt` | библиотека ядра `mkcore` (+ zstd, lz4 — `cmake/ModkitDeps.cmake`), `mkhost` (ФС ПК), `core_cli`, `unit_tests`, `nca_tests`, `app_update_tests`, `game_actions_tests`, `symbol_names_tests`; ctest — `unit`, `nca`, `app_update`, `game_actions`, `symbol_names` |
+| `CMakeLists.txt` | библиотека ядра `mkcore` (+ zstd, lz4 — `cmake/ModkitDeps.cmake`), `mkhost` (ФС ПК), `core_cli`, `unit_tests`, `nca_tests`, `app_update_tests`, `game_actions_tests`, `symbol_names_tests`, `bridge_tests`; ctest — `unit`, `nca`, `app_update`, `game_actions`, `symbol_names`, `bridge` |
 | `host_fs.*` | `IFileSystem`/`IClock` на `std::filesystem` (запись через `.part` → rename; поверх существующего — только `*_replace`, как на FAT консоли) |
+| `bridge_tests.cpp`, `bridge_shim.cpp` | мост `source/core_bridge.cpp` с настоящим ядром и подставной платформой (тома `sdmc:/`, `mkexefs:/`, `romfs:/` — папки во временном каталоге, счётчик чтений; `<switch.h>` — `preview/shim`): кэш проверки игры переживает операцию — после подмены и снятия sdk страница игры не открывает и не читает exefs, сторона sdk — из кэша по sha256, квитанция и подмена — живьём |
 | `unit_tests.cpp` | синтетика без файлов игр: SHA-256, таблица BIC, кадры zstd/ZBIC, LZ4, npdm, квитанция (текст как `json.dumps` эталона), DEFLATE и NACP, имена папок, правила ZBIC и sdk, исполнитель и снятие, свои без `.bak` и вид сборки, логи (отчёты, выбор последнего отчёта о падении по датам и именам, сборка и zip), sdk из установленных игр (`mk::harvest`: кэш, выбор кандидатов, имя папки, сохранение); негативные пробы; затвор нуля — 80 проверок (сейчас — 159) |
 | `app_update_tests.cpp` | обновление приложения и настройки — переносимая часть `platform/` (`app_update.cpp`, `app_config.cpp`) на подставных ответах GitHub и собранных в памяти `.nro`, без сети: версии, разбор релиза и sha256, «что нового», решение показать окно, проверка `.nro` (NACP, размер, sha256), `.new`/`.new.part`/`.old`/`.new.stale`, `config.json` (сейчас — 88 проверок) |
 | `fixture_deflate.h` | эталон raw DEFLATE (динамический Хаффман), сгенерирован Python zlib из псевдослучайного текста |

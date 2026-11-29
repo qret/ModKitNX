@@ -1,4 +1,5 @@
-<!-- ModKitNX — план → прогресс → итог; содержимое строится в коде (ui/src/operation_activity.cpp).
+<!-- ModKitNX — экран «Найти sdk в других играх» (ui/src/sdk_harvest_activity.cpp): прокрутка и тело «body»; содержимое строится в коде.
+     Экран операции (ui/src/operation_activity.cpp) с 29.11.2026 строит вид сам (кнопки закреплены внизу).
      SPDX-License-Identifier: GPL-3.0-or-later -->
 <brls:AppletFrame>
     <brls:ScrollingFrame width="auto" height="auto" grow="1.0">

@@ -38,12 +38,50 @@ OperationActivity::OperationActivity(OpKind op, const mk::app::GameDetails& d, s
 
 OperationActivity::~OperationActivity() { *alive_ = false; }
 
+// Шапка → прокрутка текста (тело «body», без фокуса внутри) → закреплённый ряд кнопок. Раньше кнопки стояли в конце
+// тела внутри ScrollingFrame: фокус на «Установить»/«Готово» прокручивал длинный план и итог к низу, и экран
+// открывался с срезанным верхом (фото оператора 29.11.2026, Silver Pines).
+brls::View* OperationActivity::createContentView() {
+    auto* root = makeColumn();
+    scroller_ = makeTextScroller(this);
+    auto* content = makeColumn();
+    content->setId("body");
+    content->setPadding(20, 60, 16, 60);
+    scroller_->setContentView(content);
+    root->addView(scroller_);
+    buttonBar_ = makeRow();
+    buttonBar_->setId("op_buttons");
+    buttonBar_->setPadding(12, 60, 14, 60);
+    buttonBar_->setLineColor(colLine());
+    buttonBar_->setLineTop(1);
+    buttonBar_->setVisibility(brls::Visibility::GONE);
+    root->addView(buttonBar_);
+    bindScrollKeys(root, scroller_);
+    root_ = root;
+    return new brls::AppletFrame(root);
+}
+
+void OperationActivity::resetPage() {
+    buttonBar_->clearViews();
+    buttonBar_->setVisibility(brls::Visibility::GONE);
+    scroller_->setContentOffsetY(0, false);
+}
+
+brls::Button* OperationActivity::addBarButton(const std::string& label, const brls::ButtonStyle* style,
+                                              std::function<void()> cb) {
+    auto* b = makeButton(label, style, std::move(cb));
+    buttonBar_->addView(b);
+    buttonBar_->setVisibility(brls::Visibility::VISIBLE);
+    return b;
+}
+
 void OperationActivity::onContentAvailable() {
     if (auto* frame = dynamic_cast<brls::AppletFrame*>(getContentView())) {
         frame->setTitle(trf("op/" + std::string(opKey(op_)) + "/screen_title", d_.row.name));
     }
-    // B перехватывается на теле экрана раньше, чем у AppletFrame: во время записи — ничего не делает.
-    body->registerAction(tr("hint/back"), brls::ControllerButton::BUTTON_B, [this](brls::View*) {
+    // B перехватывается на корне экрана (предок и тела, и ряда кнопок) раньше, чем у AppletFrame: во время записи —
+    // ничего не делает.
+    root_->registerAction(tr("hint/back"), brls::ControllerButton::BUTTON_B, [this](brls::View*) {
         if (running_) {
             brls::Application::notify(tr("op/cant_leave"));
             return true;
@@ -66,6 +104,7 @@ void OperationActivity::holdFocusOnBody() {
 
 void OperationActivity::showPlanning() {
     holdFocusOnBody();
+    resetPage();
     body->clearViews();
     body->addView(makeLabel(tr("op/planning"), 24, colSub()));
     AliveToken alive = alive_;
@@ -87,6 +126,7 @@ std::string OperationActivity::errorText() const {
 
 void OperationActivity::showPlan() {
     holdFocusOnBody();
+    resetPage();
     body->clearViews();
     body->setFocusable(false);
     if (!plan_.ok) {
@@ -94,10 +134,7 @@ void OperationActivity::showPlan() {
         fail->setMarginTop(0);
         addSubLine(fail, errorText(), colText(), 20);
         body->addView(fail);
-        auto* back = makeButton(tr("common/back"), &brls::BUTTONSTYLE_BORDERED, [this] { finish(); });
-        back->setMarginTop(24);
-        body->addView(back);
-        brls::Application::giveFocus(back);
+        brls::Application::giveFocus(addBarButton(tr("common/back"), &brls::BUTTONSTYLE_BORDERED, [this] { finish(); }));
         return;
     }
 
@@ -129,15 +166,11 @@ void OperationActivity::showPlan() {
     if (isRemoval(op_)) body->addView(makeSubCard(Tone::Neutral, icon::kInfo, tr("op/removal_note"), 18));
     if (debug_) body->addView(makeSubCard(Tone::Info, icon::kInfo, tr("debug/plan_note"), 19));
 
-    auto* buttons = makeRow();
-    buttons->setMarginTop(22);
-    buttons->setMarginBottom(30);
-    auto* go = makeButton(tr("op/" + std::string(opKey(op_)) + "/confirm_btn"),
-                          isRemoval(op_) ? dangerStyle() : &brls::BUTTONSTYLE_PRIMARY,
-                          [this] { confirmThenRun(); });
-    buttons->addView(go);
-    buttons->addView(makeButton(tr("common/back"), &brls::BUTTONSTYLE_BORDERED, [this] { finish(); }));
-    body->addView(buttons);
+    // Кнопки — в закреплённом ряду под текстом: фокус на них не прокручивает план, он виден с первой строки.
+    auto* go = addBarButton(tr("op/" + std::string(opKey(op_)) + "/confirm_btn"),
+                            isRemoval(op_) ? dangerStyle() : &brls::BUTTONSTYLE_PRIMARY, [this] { confirmThenRun(); });
+    go->setId("op_confirm_btn");
+    addBarButton(tr("common/back"), &brls::BUTTONSTYLE_BORDERED, [this] { finish(); });
     brls::Application::giveFocus(go);
 }
 
@@ -159,6 +192,7 @@ void OperationActivity::confirmThenRun() {
 void OperationActivity::run() {
     running_ = true;
     holdFocusOnBody();
+    resetPage();
     body->clearViews();
     body->addView(makeLabel(tr("op/" + std::string(opKey(op_)) + "/running"), 28, colText()));
     stepLabel_ = makeLabel(tr("op/starting"), 21, colText());
@@ -211,6 +245,7 @@ void OperationActivity::run() {
 
 void OperationActivity::showResult() {
     holdFocusOnBody();
+    resetPage();
     body->clearViews();
     body->setFocusable(false);
     stepLabel_ = nullptr;
@@ -251,15 +286,15 @@ void OperationActivity::showResult() {
     if (!result_.receiptPath.empty()) addPath(trf("op/receipt", result_.receiptPath));
     if (!result_.logPath.empty()) addPath(trf("op/log", result_.logPath));
 
-    auto* done = makeButton(tr("op/done_btn"), &brls::BUTTONSTYLE_PRIMARY, [this] { finish(); });
-    done->setMarginTop(24);
-    done->setMarginBottom(30);
-    body->addView(done);
+    auto* done = addBarButton(tr("op/done_btn"), &brls::BUTTONSTYLE_PRIMARY, [this] { finish(); });
+    done->setId("op_done_btn");
     brls::Application::giveFocus(done);
 }
 
 void OperationActivity::finish() {
-    if (running_) return;
+    // Двойное «Готово»/«Назад» до конца анимации снимало бы и экран игры под этим.
+    if (running_ || closing_) return;
+    closing_ = true;
     std::function<void(bool)> cb = finished_ ? onDone_ : std::function<void(bool)>{};
     const bool ok = finished_ && result_.ok;
     brls::Application::popActivity(brls::TransitionAnimation::FADE, [cb, ok] {

@@ -97,6 +97,8 @@ void GameActivity::reload() {
 void GameActivity::build() {
     clearBody();
     sdkRows_.clear();
+    sdkToggle_ = nullptr;
+    sdkListOpen_ = false;   // каждое построение страницы — свёрнутый список sdk
     modRows_.clear();
     fixesBox_ = nullptr;
     sdkButtons_ = nullptr;
@@ -381,6 +383,19 @@ void GameActivity::buildSdk(brls::Box* parent) {
             });
             sdkRows_.push_back(r);
             sdkChoiceBox_->addView(r);
+        }
+        // Найденных sdk много — список свёрнут до выбранной (рекомендованной) строки; кнопка раскрывает весь.
+        if (sdk_.size() > 2) {
+            sdkToggle_ = makeButton(trf("sdk/list_show_all", std::to_string(sdk_.size())), &brls::BUTTONSTYLE_BORDERLESS,
+                                    [this] {
+                                        sdkListOpen_ = !sdkListOpen_;
+                                        applySdkRows();
+                                    });
+            sdkToggle_->setId("sdk_list_toggle");
+            sdkToggle_->setMarginTop(4);
+            auto* toggleRow = makeRow();
+            toggleRow->addView(sdkToggle_);
+            sdkChoiceBox_->addView(toggleRow);
         }
         refresh();
     }
@@ -821,9 +836,8 @@ void GameActivity::refreshActions() {
         sdkButtons_->addView(b);
     }
     sdkChoiceBox_->setVisibility(a.sdkChoice ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
-    // Скрытые строки выбора sdk не должны ловить фокус: иначе крестовина ходит по невидимым строкам, а рамка —
-    // точкой над карточкой (фото оператора 20.11.2026, Pokémon Legends: Z-A).
-    for (auto* r : sdkRows_) r->setFocusable(a.sdkChoice);
+    sdkChoiceShown_ = a.sdkChoice;
+    applySdkRows();
     if (debugRow_) debugRow_->setVisibility(a.debugToggle ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
 
     actionsBox_->clearViews();
@@ -922,6 +936,23 @@ void GameActivity::refreshActions() {
         actionsBox_->addView(logsRow);
     }
     if (!firstFocus_) firstFocus_ = main;
+}
+
+void GameActivity::applySdkRows() {
+    // Свёрнутый список — только выбранная строка («Не подменять» или sdk); переключателя нет (sdk 1–2) — все строки.
+    const bool collapsed = sdkToggle_ && !sdkListOpen_;
+    const int picked = sdkChoice_ + 1;   // индекс строки в sdkRows_
+    for (size_t i = 0; i < sdkRows_.size(); ++i) {
+        const bool shown = !collapsed || static_cast<int>(i) == picked;
+        sdkRows_[i]->setVisibility(shown ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
+        // Скрытые строки не должны ловить фокус: иначе крестовина ходит по невидимым строкам, а рамка — точкой над
+        // карточкой (фото оператора 20.11.2026, Pokémon Legends: Z-A).
+        sdkRows_[i]->setFocusable(sdkChoiceShown_ && shown);
+    }
+    if (sdkToggle_) {
+        sdkToggle_->setText(sdkListOpen_ ? tr("sdk/list_collapse") : trf("sdk/list_show_all", std::to_string(sdk_.size())));
+        sdkToggle_->setFocusable(sdkChoiceShown_);
+    }
 }
 
 std::string GameActivity::selectedSdkPath() const {
