@@ -1,6 +1,8 @@
 // Кэш показа: отпечатки файлов sdk, список игр, проверка игры. См. mk/cache.hpp.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "mk/cache.hpp"
+#include "mk/npdm.hpp"
+#include "mk/program.hpp"
 
 #include <cctype>
 #include <cstdio>
@@ -208,6 +210,14 @@ std::vector<SdkEntry> scan_sdk_cached(Env& env, const std::vector<SdkRoot>& root
 
 // ------------------------------------------------------------ games.json
 
+void set_entry_key(GameEntry& e, const std::string& key) {
+    if (e.key != key) {
+        e.program_offsets.clear();
+        e.launches_programs.reset();
+    }
+    e.key = key;
+}
+
 GamesCache parse_games(const Bytes& data, const std::string& app) {
     GamesCache c;
     try {
@@ -232,6 +242,15 @@ GamesCache parse_games(const Bytes& data, const std::string& app) {
                     w.sha256 = str(s, "sha256");
                     if (!is_hex(w.sha256, 64)) throw std::runtime_error("bad sha");
                     g.swap = w;
+                }
+                if (e.contains("program_offsets")) {
+                    for (const auto& o : e.at("program_offsets")) {
+                        const int v = o.get<int>();
+                        if (v < 0 || v > 0xFF) throw std::runtime_error("bad offset");
+                        g.program_offsets.push_back(static_cast<uint8_t>(v));
+                    }
+                    if (e.contains("launches_programs") && !e.at("launches_programs").is_null())
+                        g.launches_programs = e.at("launches_programs").get<bool>();
                 }
                 c.games[tid] = std::move(g);
             } catch (const std::exception&) {
@@ -263,6 +282,10 @@ Bytes dump_games(const GamesCache& c, const std::string& app) {
             e["swap"] = std::move(s);
         } else {
             e["swap"] = nullptr;
+        }
+        if (g.program_offsets.size() > 1) {
+            e["program_offsets"] = g.program_offsets;
+            e["launches_programs"] = g.launches_programs ? json(*g.launches_programs) : json(nullptr);
         }
         games[tid] = std::move(e);
     }
@@ -402,6 +425,25 @@ std::optional<GameCheck> parse_game_check(const Bytes& data, const std::string& 
             ForecastSdk s;
             if (is_hex(sha, 64) && sdk_from_json(e, s)) c.by_sdk[sha] = std::move(s);
         }
+        if (j.contains("launches_programs")) {
+            if (!j["launches_programs"].is_boolean()) return std::nullopt;
+            c.launches_programs = j["launches_programs"].get<bool>();
+        }
+        if (j.contains("programs")) {
+            std::vector<ProgramCheck> v;
+            for (const auto& e : j.at("programs")) {
+                ProgramCheck p;
+                p.tid = str(e, "tid");
+                if (!is_hex(p.tid, 16)) return std::nullopt;
+                p.index = e.at("index").get<int>();
+                p.opened = flag(e, "opened");
+                p.zbic_files = strs(e.at("zbic_files"));
+                p.exefs = e.at("exefs");
+                if (!p.exefs.is_object()) return std::nullopt;
+                v.push_back(std::move(p));
+            }
+            c.programs = std::move(v);
+        }
         return c;
     } catch (const std::exception&) {
         return std::nullopt;
@@ -424,6 +466,21 @@ Bytes dump_game_check(const GameCheck& c, const std::string& app) {
     json by = json::object();
     for (const auto& [sha, s] : c.by_sdk) by[sha] = sdk_to_json(s);
     j["by_sdk"] = std::move(by);
+    // Только у игры из нескольких программ (поле задано): у однопрограммной файл кэша тот же, что раньше.
+    if (c.launches_programs) j["launches_programs"] = *c.launches_programs;
+    if (c.programs) {
+        json v = json::array();
+        for (const auto& p : *c.programs) {
+            json e = json::object();
+            e["tid"] = p.tid;
+            e["index"] = p.index;
+            e["opened"] = p.opened;
+            e["zbic_files"] = p.zbic_files;
+            e["exefs"] = p.exefs;
+            v.push_back(std::move(e));
+        }
+        j["programs"] = std::move(v);
+    }
     return to_bytes(j);
 }
 
@@ -469,6 +526,12 @@ size_t remove_cache_files(Env& env, const std::string& cache_dir, const std::set
             if (!is_hex(tid, 16)) continue;
             for (auto& ch : tid) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
             if (keep && keep->count(tid)) continue;
+            // Подпрограмма игры из keep (…C001 при …C000; файл кэша по её program id): игра на месте — не трогать.
+            if (keep) {
+                const uint64_t pid = std::stoull(tid, nullptr, 16);
+                const std::string app = tid_hex(program::application_base(pid));
+                if (keep->count(app) && program::is_subprogram_of(program::application_base(pid), pid)) continue;
+            }
             drop(path_join(dir, e.name));
         }
     };

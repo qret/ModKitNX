@@ -172,7 +172,8 @@
         "FS_WRITE": "Write error: {0}",
         "FAIL_LOGS_FORBIDDEN": "A forbidden file got into the logs: {0}",
         "FAIL_ZIP_TOO_BIG": "A file for the archive is larger than 4 GB: {0}",
-        "FAIL_ZIP_TOO_MANY": "Too many files for the archive."
+        "FAIL_ZIP_TOO_MANY": "Too many files for the archive.",
+        "FAIL_PROGRAM_ID_MISMATCH": "The program id in this program's main.npdm ({1}) does not match its folder {0} — this is the code of another program; nothing is installed."
     },
     "logs": {
         "put": "{0} ← {1}",

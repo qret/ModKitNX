@@ -48,7 +48,9 @@ public:
     // «Сбросить кэш» (настройки): файлы кэша показа приложения и память. Возвращает число убранных файлов.
     size_t resetCache();
 
-    // План и исполнение. Экран плана держит PlanView; apply исполняет последний построенный план.
+    // План и исполнение. Экран плана держит PlanView; apply исполняет последний построенный план. Игра из нескольких
+    // программ, которая запускает свои программы (GameDetails::programs, launchesPrograms): установка и подмена sdk —
+    // на каждую программу в её atmosphere/contents/<program id>; снятие — и папки подпрограмм с нашей квитанцией.
     // debugBuild — «Отладочная сборка»: ядро ставит диагностический вариант модуля (autofix-diag / ранний).
     PlanView plan(OpKind op, const GameDetails& d, const std::string& modPath, const std::string& sdkPath,
                   bool debugBuild);
@@ -76,6 +78,9 @@ public:
 private:
     Model() = default;
     void scanSdkLocked(bool useCache = true);
+    // Запись набора планов игры из нескольких программ: по одной программе (её exefs, план, запись), ошибка — стоп.
+    ApplyView applyPrograms(const GameDetails& d, const std::vector<uint64_t>& programs,
+                            const std::function<void(size_t, size_t, const PlanItem&)>& progress);
 
     bool servicesOk_ = false;
     std::mutex sdkMtx_;

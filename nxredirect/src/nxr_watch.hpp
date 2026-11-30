@@ -20,10 +20,13 @@
  *     игры на паузу не ставятся ни разу.
  *
  * ЧТО ЗДЕСЬ. Кольцо (Ring), первый журнал (FirstLog), таблица потоков из хука
- * nn::os::StartThread (Threads), решение «стоит / идёт» по выборкам PC и LR
- * (Track, Hang), когда снимать все потоки (FullSnap), разбор цепочки кадров по fp (WalkFrames), поиск поля
+ * nn::os::StartThread (Threads), решение «стоит / идёт» по выборкам PC, LR и
+ * хеша верхних кадров (FrameSig, Track, Hang, AddStill), когда снимать все потоки
+ * (FullSnap), разбор цепочки кадров по fp (WalkFrames), поиск поля
  * дескриптора в nn::os::ThreadType самопроверкой (FindHandleOffset), адрес как
- * «модуль+смещение» (Modules, AddAddr) и строка события (FormatEvent). Всё это
+ * «модуль+смещение» (Modules, AddAddr), GNU build-id модуля (FindNoteBuildId),
+ * svc ожидания и «ждут один объект» (SvcAtPc, MakeWaitKey, AssignWaitGroups) и
+ * строка события (FormatShort). Всё это
  * прогоняет хост-тест hosttest/watch_test.cpp (run_watchtest.sh — с поломками).
  *
  * ПОРЯДОК ПАМЯТИ КОЛЬЦА. Ячейка — номер-печать seq и событие. Писатель: захват
@@ -58,6 +61,7 @@ namespace nxr::watch {
         KindEarly   = 2,   /* OpenFile до открытия затвора (подмены не было)       */
         KindMount   = 3,   /* nn::fs::MountRom (оба варианта)                      */
         KindUnmount = 4,   /* nn::fs::Unmount                                      */
+        KindExec    = 5,   /* nn::oe::ExecuteProgram: number — index, result — размер параметра */
     };
 
     /* Путь хранится с ХВОСТОМ: длинный путь — "..." + последние символы (имя файла
@@ -282,23 +286,54 @@ namespace nxr::watch {
     /* СТОРОЖ: «стоит / идёт» по выборкам PC и LR                          */
     /* ------------------------------------------------------------------ */
 
-    /* Сколько поток должен простоять (PC и LR не меняются), чтобы это стало
+    /* Сколько поток должен простоять (сигнатура не меняется), чтобы это стало
        «подозрением на зависание». */
     constexpr std::uint64_t HangTicks = 10 * TickHz;
+
+    /*
+     * СИГНАТУРА ВЫБОРКИ — PC, LR и хеш первых SigFrames адресов возврата по fp.
+     * Одних PC и LR мало: внутри общей обёртки ожидания nnSdk (svc 0x1C и ret) они
+     * одинаковы при ЛЮБОМ ожидании, и поток, который между ожиданиями работал
+     * (The Long Dark, 29.11.2026: главный «стоит с +58.5 с», а файлы открывал до
+     * +61.7 с), выглядел стоящим. Кадры уже снимаются для печати — берутся они же.
+     * Ограничение: поток, который ждёт в одном и том же месте одной и той же
+     * цепочкой вызовов (цикл «подождал — проверил — снова ждёт»), по-прежнему
+     * выглядит стоящим.
+     */
+    constexpr int SigFrames = 4;
+
+    inline std::uint64_t FrameSig(const std::uint64_t* f, int n) {
+        std::uint64_t h = 0xCBF29CE484222325ull;   /* FNV-1a, 64 бита */
+        const int k = n < SigFrames ? (n > 0 ? n : 0) : SigFrames;
+        for (int i = 0; i < k; ++i) {
+            std::uint64_t v = f[i];
+            for (int b = 0; b < 8; ++b) {
+                h ^= v & 0xFF;
+                h *= 0x100000001B3ull;
+                v >>= 8;
+            }
+        }
+        h ^= static_cast<std::uint64_t>(k);
+        h *= 0x100000001B3ull;
+        return h;
+    }
 
     struct Track {
         std::uint64_t pc      = 0;
         std::uint64_t lr      = 0;
-        std::uint64_t since   = 0;   /* тик выборки, с которой PC и LR те же */
-        std::uint64_t last    = 0;   /* тик последней выборки                */
+        std::uint64_t sig     = 0;   /* FrameSig верхних кадров               */
+        std::uint64_t since   = 0;   /* тик выборки, с которой сигнатура та же */
+        std::uint64_t last    = 0;   /* тик последней выборки                 */
         std::uint32_t samples = 0;
         bool          have    = false;
     };
 
-    inline void Sample(Track& t, std::uint64_t pc, std::uint64_t lr, std::uint64_t now) {
-        if (!t.have || t.pc != pc || t.lr != lr) {
+    inline void Sample(Track& t, std::uint64_t pc, std::uint64_t lr, std::uint64_t sig,
+                       std::uint64_t now) {
+        if (!t.have || t.pc != pc || t.lr != lr || t.sig != sig) {
             t.pc    = pc;
             t.lr    = lr;
+            t.sig   = sig;
             t.since = now;
             t.have  = true;
         }
@@ -306,7 +341,7 @@ namespace nxr::watch {
         ++t.samples;
     }
 
-    /* Сколько тиков PC и LR не менялись (по выборкам). */
+    /* Сколько тиков сигнатура не менялась (по выборкам). */
     inline std::uint64_t StillTicks(const Track& t) {
         return t.have && t.last >= t.since ? t.last - t.since : 0;
     }
@@ -359,7 +394,10 @@ namespace nxr::watch {
      * в первом цикле эпизода подозрения и, пока эпизод длится, не чаще раза в
      * FullSnapEvery. Новый эпизод — снова сразу.
      */
-    constexpr std::uint64_t FullSnapEvery = 30 * TickHz;
+    /* 10 с (было 30 с до 29.11.2026): у оператора отчёт закрылся через 15 с после
+       подозрения, второго снимка не было — «стоит» у других потоков не измерено.
+       Снимок всех — только при подозрении, в норме игры не стоит ничего. */
+    constexpr std::uint64_t FullSnapEvery = 10 * TickHz;
 
     struct FullSnap {
         std::uint32_t episode = 0;   /* эпизод, в котором снят последний снимок */
@@ -574,10 +612,15 @@ namespace nxr::watch {
     /* АДРЕС -> «модуль+смещение» (как в отчёте Atmosphère)                */
     /* ------------------------------------------------------------------ */
 
+    /* BuildId в отчёте — первые 16 байт (у main The Long Dark он и есть 16 байт). */
+    constexpr std::size_t BuildIdShown = 16;
+
     struct Module {
         std::uint64_t base;
         std::uint64_t end;      /* конец кода (адрес возврата/PC — только код) */
         char          name[24];
+        unsigned char buildId[BuildIdShown];
+        std::uint8_t  buildIdLen;   /* 0 — не найден («?») */
     };
 
     template <std::size_t N>
@@ -587,14 +630,21 @@ namespace nxr::watch {
 
         void Clear() { n = 0; }
 
-        /* name/len — имя из rodata (может быть nullptr/0 — тогда «модуль#k»). */
-        void Add(std::uint64_t base, std::uint64_t end, const char* name, std::uint32_t len) {
+        /* name/len — имя из rodata (может быть nullptr/0 — тогда «модуль#k»);
+           bid/bidLen — GNU build-id (FindNoteBuildId), nullptr/0 — не найден. */
+        void Add(std::uint64_t base, std::uint64_t end, const char* name, std::uint32_t len,
+                 const unsigned char* bid = nullptr, std::size_t bidLen = 0) {
             if (n >= static_cast<int>(N)) {
                 return;
             }
             Module& x = m[n];
             x.base = base;
             x.end  = end;
+            x.buildIdLen = 0;
+            for (std::size_t i = 0; bid != nullptr && i < bidLen && i < BuildIdShown; ++i) {
+                x.buildId[i] = bid[i];
+                x.buildIdLen = static_cast<std::uint8_t>(i + 1);
+            }
             logs::Out o(x.name, sizeof(x.name));
             if (name != nullptr && len != 0) {
                 o.AddN(name, len < sizeof(x.name) - 1 ? len : sizeof(x.name) - 1);
@@ -648,6 +698,518 @@ namespace nxr::watch {
         o.Ch('.');
         o.Dec(ms % 1000, 3);
     }
+
+    /* «Сколько стоит» по-человечески: одна выборка — ещё не сравнить; сигнатура
+       сменилась на последней выборке — «сдвинулся», а не «стоит 0.000 с». */
+    inline void AddStill(logs::Out& o, const Track& t) {
+        if (!t.have || t.samples < 2) {
+            o.Add("первая выборка");
+            return;
+        }
+        const std::uint64_t s = StillTicks(t);
+        if (s == 0) {
+            o.Add("сдвинулся с прошлой выборки");
+            return;
+        }
+        o.Add("стоит ");
+        AddSeconds(o, s);
+        o.Add(" с");
+    }
+
+    /* Байты сырым hex через пробел: "00 1f a0". */
+    inline void AddBytes(logs::Out& o, const unsigned char* p, std::size_t n) {
+        static const char D[] = "0123456789abcdef";
+        for (std::size_t i = 0; i < n; ++i) {
+            if (i != 0) {
+                o.Ch(' ');
+            }
+            o.Ch(D[p[i] >> 4]);
+            o.Ch(D[p[i] & 0xF]);
+        }
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* GNU BUILD-ID МОДУЛЯ                                                 */
+    /* ------------------------------------------------------------------ */
+    /*
+     * Запись note: namesz = 4, descsz, type = 3 (NT_GNU_BUILD_ID), "GNU\0", id.
+     * У NSO она лежит в конце .rodata (в 0x20–0x24 байтах от конца сегмента), id
+     * совпадает с началом ModuleId заголовка NSO — сверено на exefs The Long Dark
+     * 2.56 и базовой версии: main, sdk, subsdk0, rtld. Длина бывает разной: у main
+     * TLD (Unity) descsz = 0x10, у остальных 0x14; прежний поиск
+     * (nxr::autofix::FindBuildId) ждал только 0x14 — отсюда «BuildID=?» в шапке.
+     * Ищем с КОНЦА окна, как creport Atmosphère, любую длину 1..0x20.
+     * Возвращает длину id (в out — первые min(длина, cap) байт) или 0.
+     */
+    inline std::size_t FindNoteBuildId(const unsigned char* p, std::uint64_t n, unsigned char* out,
+                                       std::size_t cap) {
+        if (p == nullptr || n < 17) {
+            return 0;
+        }
+        for (std::uint64_t i = n - 17;; --i) {
+            if (p[i + 12] == 'G' && p[i + 13] == 'N' && p[i + 14] == 'U' && p[i + 15] == 0 &&
+                Le32(p + i) == 4 && Le32(p + i + 8) == 3) {
+                const std::uint32_t d = Le32(p + i + 4);
+                if (d >= 1 && d <= 0x20 && d <= n - i - 16) {
+                    for (std::size_t b = 0; b < d && b < cap; ++b) {
+                        out[b] = p[i + 16 + b];
+                    }
+                    return d;
+                }
+            }
+            if (i == 0) {
+                break;
+            }
+        }
+        return 0;
+    }
+
+    /* "E42215B57DAC0030EA3337FAE4D08339" или "?". */
+    inline void AddBuildId(logs::Out& o, const Module& m) {
+        if (m.buildIdLen == 0) {
+            o.Ch('?');
+            return;
+        }
+        for (std::size_t i = 0; i < m.buildIdLen; ++i) {
+            o.HexUpper(m.buildId[i], 2);
+        }
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* ОБЪЕКТ ОЖИДАНИЯ: на каком svc стоит поток                           */
+    /* ------------------------------------------------------------------ */
+    /*
+     * У ждущего потока PC — на инструкции svc (ядро Mesosphère в
+     * GetThreadContext3 отматывает PC на 4 назад, если вызов перезапускаемый)
+     * или сразу за ней. Отсюда: svc #imm ищется сначала по PC, потом по PC-4
+     * (обёртки nnSdk — «svc; ret» подряд, svc за svc не бывает).
+     * Кодировка: svc #imm16 = 0xD4000001 | imm16 << 5. read(addr, &u32) — чтение
+     * кода с проверкой доступности; -1 — не svc.
+     */
+    inline bool IsSvcInsn(std::uint32_t insn, std::uint32_t* imm) {
+        if ((insn & 0xFFE0001Fu) != 0xD4000001u) {
+            return false;
+        }
+        *imm = (insn >> 5) & 0xFFFF;
+        return true;
+    }
+
+    template <typename Read32>
+    inline int SvcAtPc(Read32&& read, std::uint64_t pc) {
+        std::uint32_t insn = 0, imm = 0;
+        if ((pc & 3) != 0) {
+            return -1;
+        }
+        if (read(pc, &insn) && IsSvcInsn(insn, &imm)) {
+            return static_cast<int>(imm);
+        }
+        if (pc >= 4 && read(pc - 4, &insn) && IsSvcInsn(insn, &imm)) {
+            return static_cast<int>(imm);
+        }
+        return -1;
+    }
+
+    /* Подпись svc, на котором поток стоит; nullptr — не из списка ожиданий. */
+    inline const char* SvcWaitName(int svc) {
+        switch (svc) {
+            case 0x0B: return "SleepThread (сон)";
+            case 0x18: return "WaitSynchronization (ожидание дескрипторов)";
+            case 0x1A: return "ArbitrateLock (захват мьютекса)";
+            case 0x1C: return "WaitProcessWideKeyAtomic (условная переменная)";
+            case 0x34: return "WaitForAddress (ожидание по адресу)";
+            default:   return nullptr;
+        }
+    }
+
+    /* Ожидание объекта (сон — не объект). */
+    inline bool IsWaitSvc(int svc) {
+        return svc == 0x18 || svc == 0x1A || svc == 0x1C || svc == 0x34;
+    }
+
+    /* Адрес ключа из аргументов svc (0 — у этого svc его нет):
+       0x1C WaitProcessWideKeyAtomic(addr x0, cv_key x1, tag, timeout) — x1;
+       0x1A ArbitrateLock(owner, addr x1, tag) — x1; 0x34 WaitForAddress(addr x0, …) — x0. */
+    inline std::uint64_t SvcKeyAddr(int svc, const std::uint64_t (&x)[4]) {
+        switch (svc) {
+            case 0x1A:
+            case 0x1C: return x[1];
+            case 0x34: return x[0];
+            default:   return 0;
+        }
+    }
+
+    /*
+     * Ключ «тот же объект». Аргументы svc (x0–x3) ядро Mesosphère для потока
+     * внутри svc НЕ отдаёт: GetThreadContext3 копирует только x19–x28 (остальные —
+     * нули). Поэтому:
+     *   - есть аргументы (не все нули) — ключ: svc + объект (x1 для 0x18/0x1A/0x1C,
+     *     x0 для 0x34), место вызова неважно;
+     *   - нулевые — ключ: svc + LR (место вызова обёртки) + x19 + x20. В одном
+     *     месте вызова регистры распределены одинаково; в nnSdk 19.3.13 обёртка
+     *     условной переменной держит адреса мьютекса и ключа именно в x19/x20
+     *     (дизассемблер, nnSdk+0x1458e8). Совпало всё — почти наверняка один объект;
+     *     разные объекты в одну группу так не попадут, а один объект из разных мест
+     *     вызова — в разные (ошибка в безопасную сторону).
+     */
+    struct WaitKey {
+        int           svc  = -1;     /* -1 — не ожидание объекта */
+        bool          args = false;
+        std::uint64_t lr   = 0;
+        std::uint64_t a    = 0;
+        std::uint64_t b    = 0;
+    };
+
+    inline WaitKey MakeWaitKey(int svc, const std::uint64_t (&x)[4], std::uint64_t lr,
+                               std::uint64_t x19, std::uint64_t x20) {
+        WaitKey k {};
+        if (!IsWaitSvc(svc)) {
+            return k;
+        }
+        k.svc  = svc;
+        k.args = (x[0] | x[1] | x[2] | x[3]) != 0;
+        if (k.args) {
+            k.a = svc == 0x34 ? x[0] : x[1];
+        } else {
+            k.lr = lr;
+            k.a  = x19;
+            k.b  = x20;
+        }
+        return k;
+    }
+
+    inline bool SameWait(const WaitKey& p, const WaitKey& q) {
+        return p.svc >= 0 && p.svc == q.svc && p.args == q.args && p.a == q.a && p.b == q.b &&
+               (p.args || p.lr == q.lr);
+    }
+
+    /*
+     * Что о потоке на svc ожидания пишет отчёт. Заполняется потоком
+     * отчёта ПОСЛЕ снятия паузы (пауза не длиннее прежней). readable(addr, len) —
+     * область доступна для чтения (в модуле — svcQueryMemory, право 0x06, оно и так
+     * нужно сторожу); код по PC и 16 байт у ключа читаются только после неё.
+     * Для 0x1A/0x1C/0x34: есть адрес ключа в аргументах — 16 байт вокруг него;
+     * нет (нули Mesosphère) — вокруг x19 и x20 (кандидаты, см. WaitKey).
+     */
+    /* Регистры для снимка при подозрении: x0–x3 и x19–x28 (ядро у потока в svc отдаёт
+       только x19–x28 — x0–x3 тогда нули). Номер регистра k-й ячейки — RegNo(k). */
+    constexpr int RegDumpRegs = 14;
+    inline int RegNo(int k) { return k < 4 ? k : k + 15; }
+
+    struct WaitInfo {
+        int           svc = -1;
+        std::uint64_t reg[RegDumpRegs] = {};   /* x0–x3, x19–x28 */
+        std::uint64_t x[4] = {};
+        std::uint64_t x19 = 0, x20 = 0;
+        std::uint64_t memAt[2] = {};      /* начало 16 байт (адрес & ~0xF) */
+        unsigned char mem[2][16] = {};
+        bool          memOk[2] = {};
+    };
+
+    inline bool SvcHasKeyMemory(int svc) { return svc == 0x1A || svc == 0x1C || svc == 0x34; }
+
+    template <typename Readable>
+    inline void FillWait(WaitInfo& w, std::uint64_t x0, std::uint64_t x1, std::uint64_t x2,
+                         std::uint64_t x3, std::uint64_t x19, std::uint64_t x20, std::uint64_t pc,
+                         Readable&& readable) {
+        w = WaitInfo {};
+        w.x[0] = x0; w.x[1] = x1; w.x[2] = x2; w.x[3] = x3;
+        w.x19 = x19;
+        w.x20 = x20;
+        w.svc = SvcAtPc([&](std::uint64_t a, std::uint32_t* v) {
+            if (!readable(a, 4)) {
+                return false;
+            }
+            *v = *reinterpret_cast<const volatile std::uint32_t*>(static_cast<std::uintptr_t>(a));
+            return true;
+        }, pc);
+        if (!SvcHasKeyMemory(w.svc)) {
+            return;
+        }
+        const std::uint64_t key = SvcKeyAddr(w.svc, w.x);
+        const std::uint64_t want[2] = {key != 0 ? key : x19, key != 0 ? 0 : x20};
+        for (int k = 0; k < 2; ++k) {
+            w.memAt[k] = want[k] & ~static_cast<std::uint64_t>(0xF);
+            w.memOk[k] = want[k] != 0 && w.memAt[k] != 0 && readable(w.memAt[k], 16);
+            for (int b = 0; w.memOk[k] && b < 16; ++b) {
+                w.mem[k][b] = *reinterpret_cast<const volatile unsigned char*>(
+                    static_cast<std::uintptr_t>(w.memAt[k] + b));
+            }
+        }
+    }
+
+    /* Группы «ждут один объект»: group[i] = 1.. для потоков, у которых есть хоть
+       один соседний с тем же ключом, иначе 0. use[i] = false — поток не учитывать.
+       Возвращает число групп (из двух потоков и больше). */
+    inline int AssignWaitGroups(const WaitKey* k, const bool* use, int n, int* group) {
+        for (int i = 0; i < n; ++i) {
+            group[i] = 0;
+        }
+        int next = 0;
+        for (int i = 0; i < n; ++i) {
+            if (!use[i] || group[i] != 0 || k[i].svc < 0) {
+                continue;
+            }
+            bool any = false;
+            for (int j = i + 1; j < n; ++j) {
+                if (use[j] && group[j] == 0 && SameWait(k[i], k[j])) {
+                    if (!any) {
+                        ++next;
+                        group[i] = next;
+                        any = true;
+                    }
+                    group[j] = next;
+                }
+            }
+        }
+        return next;
+    }
+
+    /* FillWait по массиву регистров контекста (g[i].x — x0..x28): плюс x0–x3 и x19–x28 в reg[]. */
+    template <typename Gprs, typename Readable>
+    inline void FillWaitRegs(WaitInfo& w, const Gprs& g, std::uint64_t pc, Readable&& readable) {
+        FillWait(w, g[0].x, g[1].x, g[2].x, g[3].x, g[19].x, g[20].x, pc, readable);
+        for (int k = 0; k < RegDumpRegs; ++k) {
+            w.reg[k] = g[RegNo(k)].x;
+        }
+    }
+
+    /* Имя потока в отчёте: «главный» (ячейка 0) или «пN». */
+    inline void AddThreadRef(logs::Out& o, int i) {
+        if (i == 0) {
+            o.Add("главный");
+            return;
+        }
+        o.Add("п");
+        o.Dec(static_cast<std::uint64_t>(i));
+    }
+
+    /*
+     * Строки ожидания под строкой потока (ничего, если поток не на svc из списка):
+     *       ждёт: svc 0x1c WaitProcessWideKeyAtomic (…)  x0-x3=0 (…)  x19=… x20=…  объект W2
+     *       память (16 байт, сырым hex): x19 @0x…: 00 11 …; x20 @0x…: не читается (…)
+     * group — номер группы AssignWaitGroups (0 — один ждёт этот объект).
+     */
+    inline void AddWaitLines(logs::Out& o, const WaitInfo& w, int group) {
+        const char* name = SvcWaitName(w.svc);
+        if (name == nullptr) {
+            return;
+        }
+        o.Add("      ждёт: svc ");
+        AddHex(o, static_cast<std::uint64_t>(w.svc));
+        o.Ch(' ');
+        o.Add(name);
+        if ((w.x[0] | w.x[1] | w.x[2] | w.x[3]) == 0) {
+            o.Add("  x0-x3=0 (ядро не отдаёт аргументы svc ждущего потока)");
+        } else {
+            for (int k = 0; k < 4; ++k) {
+                o.Add(k == 0 ? "  x0=" : k == 1 ? " x1=" : k == 2 ? " x2=" : " x3=");
+                AddHex(o, w.x[k]);
+            }
+        }
+        o.Add("  x19=");
+        AddHex(o, w.x19);
+        o.Add(" x20=");
+        AddHex(o, w.x20);
+        if (group != 0) {
+            o.Add("  объект W");
+            o.Dec(static_cast<std::uint64_t>(group));
+        }
+        o.Add("\r\n");
+        if (!SvcHasKeyMemory(w.svc)) {
+            return;
+        }
+        const bool args = SvcKeyAddr(w.svc, w.x) != 0;
+        o.Add("      память (16 байт, сырым hex):");
+        for (int k = 0; k < (args ? 1 : 2); ++k) {
+            o.Add(args ? " ключ @" : k == 0 ? " x19 @" : "; x20 @");
+            AddHex(o, w.memAt[k]);
+            o.Add(": ");
+            if (w.memOk[k]) {
+                AddBytes(o, w.mem[k], 16);
+            } else {
+                o.Add("не читается (нет в доступной памяти)");
+            }
+        }
+        o.Add("\r\n");
+    }
+
+    /* Таблица групп ожидания на N потоков: Set по каждому, Finish, Print. */
+    template <std::size_t N>
+    struct WaitGroups {
+        WaitKey key[N];
+        bool    use[N]   = {};
+        int     group[N] = {};
+        int     n      = 0;
+        int     groups = 0;
+
+        void Set(int i, bool on, const WaitInfo& w, std::uint64_t lr) {
+            if (i < 0 || i >= static_cast<int>(N)) {
+                return;
+            }
+            use[i] = on;
+            key[i] = MakeWaitKey(w.svc, w.x, lr, w.x19, w.x20);
+        }
+        void Finish(int count) {
+            n = count < static_cast<int>(N) ? count : static_cast<int>(N);
+            groups = AssignWaitGroups(key, use, n, group);
+        }
+        int GroupOf(int i) const { return i >= 0 && i < n && i < static_cast<int>(N) ? group[i] : 0; }
+
+        template <std::size_t M>
+        void Print(logs::Out& o, const Modules<M>& mods) const {
+            o.Add("--- ждут один объект (тот же svc и ключ; без аргументов svc — тот же svc, LR, x19 и x20; "
+                  "главный — из последней выборки, остальные — из снимка) ---\r\n");
+            for (int g = 1; g <= groups; ++g) {
+                int first = -1, count = 0;
+                for (int k = 0; k < n; ++k) {
+                    if (group[k] == g) {
+                        first = first < 0 ? k : first;
+                        ++count;
+                    }
+                }
+                if (first < 0) {
+                    continue;
+                }
+                const WaitKey& w = key[first];
+                o.Add("  W");
+                o.Dec(static_cast<std::uint64_t>(g));
+                o.Add(": svc ");
+                AddHex(o, static_cast<std::uint64_t>(w.svc));
+                if (w.args) {
+                    o.Add(" ключ ");
+                    AddHex(o, w.a);
+                } else {
+                    o.Add(" LR=");
+                    AddAddr(o, mods, w.lr);
+                    o.Add(" x19=");
+                    AddHex(o, w.a);
+                    o.Add(" x20=");
+                    AddHex(o, w.b);
+                }
+                o.Add(" — потоков ");
+                o.Dec(static_cast<std::uint64_t>(count));
+                o.Ch(':');
+                for (int k = 0; k < n; ++k) {
+                    if (group[k] == g) {
+                        o.Ch(' ');
+                        AddThreadRef(o, k);
+                    }
+                }
+                o.Add("\r\n");
+            }
+            if (groups == 0) {
+                o.Add("  (нет: один и тот же объект не ждут два потока и больше)\r\n");
+            }
+        }
+    };
+
+    /*
+     * РЕГИСТРЫ И ПАМЯТЬ ПО НИМ — только в цикле снимка всех потоков при подозрении
+     * (раз на эпизод и не чаще FullSnapEvery), только для главного и потоков, что ждут
+     * один объект с ним (его группа WaitGroups), не больше K потоков. Зачем: у The
+     * Long Dark главный ждёт CPU-забор рендер-потока Unity — видны должны быть поля
+     * объектов, на которые указывают регистры. По каждому из x0–x3, x19–x28 — 32 байта
+     * с адреса из регистра, если [адрес, адрес+32) — в читаемой памяти данных/кучи
+     * (isData — в модуле svcQueryMemory: права R и W, не Io; код и rodata не читаются);
+     * иначе не читается и так и пишется. Память читается потоком отчёта уже после
+     * снятия пауз — пауза потоков не длиннее прежней.
+     */
+    constexpr int RegDumpBytes = 32;
+
+    struct RegDump {
+        int           thread = -1;
+        std::uint64_t reg[RegDumpRegs] = {};
+        unsigned char mem[RegDumpRegs][RegDumpBytes] = {};
+        bool          ok[RegDumpRegs] = {};
+    };
+
+    template <std::size_t K>
+    struct RegDumps {
+        RegDump       d[K];
+        int           n    = 0;
+        std::uint64_t tick = 0;
+        bool          more = false;   /* в группе с главным потоков больше K */
+
+        /* info(i) — WaitInfo потока i или nullptr (не выбран/не жив). */
+        template <std::size_t N, typename Info, typename IsData>
+        void Take(const WaitGroups<N>& wg, Info&& info, IsData&& isData, std::uint64_t now) {
+            n    = 0;
+            more = false;
+            tick = now;
+            const int g0 = wg.GroupOf(0);
+            for (int i = 0; i < wg.n; ++i) {
+                if (i != 0 && (g0 == 0 || wg.group[i] != g0)) {
+                    continue;
+                }
+                const WaitInfo* w = info(i);
+                if (w == nullptr) {
+                    continue;
+                }
+                if (n >= static_cast<int>(K)) {
+                    more = true;
+                    break;
+                }
+                RegDump& r = d[n++];
+                r = RegDump {};
+                r.thread = i;
+                for (int k = 0; k < RegDumpRegs; ++k) {
+                    r.reg[k] = w->reg[k];
+                    r.ok[k]  = r.reg[k] != 0 && r.reg[k] + RegDumpBytes > r.reg[k] &&
+                               isData(r.reg[k], static_cast<std::uint64_t>(RegDumpBytes));
+                    for (int b = 0; r.ok[k] && b < RegDumpBytes; ++b) {
+                        r.mem[k][b] = *reinterpret_cast<const volatile unsigned char*>(
+                            static_cast<std::uintptr_t>(r.reg[k] + b));
+                    }
+                }
+            }
+        }
+
+        /* 32 байта — четыре 64-битных слова (LE), как указатели читаются глазами. */
+        template <std::size_t M>
+        void Print(logs::Out& o, const Modules<M>& mods, std::uint64_t start) const {
+            if (n == 0) {
+                return;
+            }
+            o.Add("--- регистры и память по ним (снимок при подозрении на +");
+            AddSeconds(o, tick >= start ? tick - start : 0);
+            o.Add(" с; главный и ждущие один объект с ним; 32 байта по адресу из регистра — "
+                  "только из памяти данных/кучи) ---\r\n");
+            for (int t = 0; t < n; ++t) {
+                const RegDump& r = d[t];
+                o.Add("  ");
+                AddThreadRef(o, r.thread);
+                o.Add(":\r\n");
+                for (int k = 0; k < RegDumpRegs; ++k) {
+                    o.Add("    x");
+                    o.Dec(static_cast<std::uint64_t>(RegNo(k)));
+                    o.Add(RegNo(k) < 10 ? " = " : "= ");
+                    if (mods.Find(r.reg[k]) != nullptr) {
+                        AddAddr(o, mods, r.reg[k]);
+                    } else {
+                        AddHex(o, r.reg[k]);
+                    }
+                    if (r.ok[k]) {
+                        o.Add("  [");
+                        for (int q = 0; q < RegDumpBytes / 8; ++q) {
+                            std::uint64_t v = 0;
+                            for (int b = 7; b >= 0; --b) {
+                                v = (v << 8) | r.mem[k][q * 8 + b];
+                            }
+                            o.Add(q == 0 ? "" : " ");
+                            AddHex(o, v);
+                        }
+                        o.Ch(']');
+                    } else if (r.reg[k] != 0) {
+                        o.Add("  (не данные/куча — память не читается)");
+                    }
+                    o.Add("\r\n");
+                }
+            }
+            if (more) {
+                o.Add("  (в группе с главным потоков больше — показаны первые)\r\n");
+            }
+        }
+    };
 
     /* ------------------------------------------------------------------ */
     /* СТРОКА СОБЫТИЯ                                                      */
@@ -704,6 +1266,31 @@ namespace nxr::watch {
     }
 
     /*
+     * Запуск своей программы игрой — nn::oe::ExecuteProgram(index, param, size) (The Long
+     * Dark импортирует его; гипотеза — при выборе сюжета игра запускает другую свою
+     * программу, на которой нашей подмены нет). После вызова процесс игры завершается,
+     * поэтому событие пишется в файл сразу, из хука (main.cpp, diag::NoteExec).
+     * since — тиков от начала отчёта (~0 — не печатать время).
+     */
+    inline void FormatExec(logs::Out& o, int index, std::uint64_t size, std::uint64_t since) {
+        o.Add("ExecuteProgram: игра запускает свою программу index ");
+        o.Dec(static_cast<std::uint64_t>(index < 0 ? 0 : index));
+        if (index < 0) {
+            o.Add(" (отрицательный: ");
+            AddHex(o, static_cast<std::uint32_t>(index));
+            o.Ch(')');
+        }
+        o.Add(" (размер параметра ");
+        o.Dec(size);
+        o.Ch(')');
+        if (since != ~0ull) {
+            o.Add(" на +");
+            AddSeconds(o, since);
+            o.Add(" с от начала отчёта; дальше процесс игры завершается");
+        }
+    }
+
+    /*
      * Короткая строка кольца: "  +12.345 с  п3  OpenFile #61 R SD:нет  rom:/…".
      * start — тик начала отчёта; thread — индекс потока (-1 — не узнан,
      * 0 — главный).
@@ -743,6 +1330,9 @@ namespace nxr::watch {
             case KindMount:
             case KindUnmount:
                 FormatMount(o, e);
+                break;
+            case KindExec:
+                FormatExec(o, static_cast<int>(e.number), e.result, ~0ull);
                 break;
             default:
                 o.Add("(пустое событие)");

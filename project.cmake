@@ -15,5 +15,5 @@
 # APP_AUTHOR   - shown in the Homebrew Menu (NACP author field).
 
 set(APP_NAME    "ModKitNX")
-set(APP_VERSION "1.1.4")
+set(APP_VERSION "1.1.5")
 set(APP_AUTHOR  "qret")

@@ -33,6 +33,14 @@ std::string hex32(uint32_t v) {
 
 std::string updateNumber(uint32_t v) { return std::to_string(v >> 16); }
 
+// Другие программы игры (игра из нескольких программ): их отчёты и падения — тоже этой игры.
+std::vector<std::string> otherProgramTids(const GameDetails& d) {
+    std::vector<std::string> v;
+    for (const auto& l : d.programs)
+        if (l.id != d.row.id) v.push_back(l.tid);
+    return v;
+}
+
 }  // namespace
 
 GameActivity::GameActivity(const GameRow& row, RowChanged onRowChanged)
@@ -72,7 +80,7 @@ void GameActivity::reload() {
         auto& m = mk::app::Model::instance();
         GameDetails d = m.loadDetails(row);
         std::vector<mk::app::SdkLine> sdk = m.sdkList(false);
-        ReportsInfo reports = findReports(row.tid);   // списки файлов — тоже в фоне
+        ReportsInfo reports = findReports(row.tid, otherProgramTids(d));   // списки файлов — тоже в фоне
         brls::sync([this, alive, d = std::move(d), sdk = std::move(sdk), reports]() mutable {
             if (!*alive) return;
             d_ = std::move(d);
@@ -82,6 +90,11 @@ void GameActivity::reload() {
             // Выбор по умолчанию: рекомендованная sdk, если подмена нужна; мод — тот, что стоит (квитанция), иначе
             // «без мода».
             sdkChoice_ = (d_.sdk.advice.need == SdkNeed::Needed) ? d_.sdk.advice.recommendedIndex : -1;
+            // Игра из нескольких программ, установлено частично: по умолчанию — sdk, что стоит нашей подменой в
+            // основной программе (её же получат остальные программы).
+            if (d_.partialInstall && !d_.installedSdkSha.empty())
+                for (size_t i = 0; i < sdk_.size(); ++i)
+                    if (sdk_[i].sha256 == d_.installedSdkSha) sdkChoice_ = static_cast<int>(i);
             modChoice_ = -1;
             for (size_t i = 0; i < d_.mods.size(); ++i)
                 if (!d_.mods[i].inContents && !d_.installedModPath.empty() && d_.mods[i].path == d_.installedModPath)
@@ -108,6 +121,7 @@ void GameActivity::build() {
     firstFocus_ = nullptr;
     buildHeader(body);
     buildState(body);
+    buildPrograms(body);
     buildSdk(body);
     buildFixes(body);
     buildMods(body);
@@ -134,7 +148,9 @@ void GameActivity::buildHeader(brls::Box* parent) {
     col->addView(makeLabel(trf("games/version_tid", orUnknown(row_.version), row_.tid), 18, colSub(), true));
     auto* badges = makeRow();
     badges->setMarginTop(8);
-    if (d_.ourInstalled) badges->addView(makeBadge(tr("games/badge_ours"), colOk()));
+    // Игра из нескольких программ: стоит не во всех нужных — не «установлено», а «установлено частично».
+    if (d_.partialInstall) badges->addView(makeBadge(tr("programs/badge_partial"), colWarn()));
+    else if (d_.ourInstalled) badges->addView(makeBadge(tr("games/badge_ours"), colOk()));
     if (d_.sdk.advice.need == SdkNeed::Needed) badges->addView(makeBadge(tr("games/badge_sdk_needed"), colWarn()));
     if (d_.sdk.advice.need == SdkNeed::SwappedOk) badges->addView(makeBadge(tr("games/badge_sdk_swapped"), colOk()));
     col->addView(badges);
@@ -198,11 +214,37 @@ void GameActivity::buildState(brls::Box* parent) {
             color = mk::plat::zbicUnpackNeeded(d_.zbicNeed) ? colWarn() : colOk();
         }
         card->addView(makeInfoLine(tr("state/zbic"), text, color));
+        // Игра запускает свои программы: сжатие ZBIC и в них (снимается при установке в каждую, где оно есть).
+        if (checked && !d_.forecastNotChecked.empty()) {
+            // Код программы не прочитан — её ZBIC не известен (не «нет»): установка проверит его по её коду.
+            auto* l = makeLabel(trf("programs/zbic_unknown", std::to_string(d_.forecastNotChecked.size())), 17, colWarn());
+            l->setMarginTop(4);
+            card->addView(l);
+        }
+        if (checked && !d_.zbicPrograms.empty()) {
+            std::string who;
+            for (const auto& t : d_.zbicPrograms) who += (who.empty() ? "" : ", ") + t;
+            auto* l = makeLabel(trf("programs/zbic_in", std::to_string(d_.zbicProgramFiles), who) + " — " + policy, 17,
+                                mk::plat::zbicUnpackNeeded(d_.zbicNeed) ? colWarn() : colSub());
+            l->setMarginTop(4);
+            card->addView(l);
+        }
     }
-    card->addView(makeInfoLine(tr("state/ours"),
-                               d_.ourInstalled ? trf("state/ours_yes", orUnknown(d_.slot), orUnknown(d_.installedAt))
-                                               : tr("state/ours_no"),
-                               d_.ourInstalled ? colOk() : colText()));
+    if (d_.partialInstall) {
+        size_t need = 0, have = 0;
+        for (const auto& l : d_.programs)
+            if (l.target) {
+                ++need;
+                if (l.installed) ++have;
+            }
+        card->addView(makeInfoLine(tr("state/ours"), trf("programs/ours_partial", std::to_string(have), std::to_string(need)),
+                                   colWarn()));
+    } else {
+        card->addView(makeInfoLine(tr("state/ours"),
+                                   d_.ourInstalled ? trf("state/ours_yes", orUnknown(d_.slot), orUnknown(d_.installedAt))
+                                                   : tr("state/ours_no"),
+                                   d_.ourInstalled ? colOk() : colText()));
+    }
     if (d_.ourInstalled) {
         // Вид сборки по квитанции: обычная / отладочная (поля diag, diag_gfx, module_variant).
         card->addView(makeInfoLine(tr("state/build_kind"),
@@ -225,7 +267,16 @@ void GameActivity::buildState(brls::Box* parent) {
         addSubLine(issues, text, color, size);
     };
     if (d_.receiptStale) issue(tr("state/stale"), colText(), 18);
-    if (d_.programIdMismatch) issue(tr("state/program_mismatch"), colText(), 18);
+    if (d_.partialInstall) issue(tr("programs/partial_issue"), colText(), 18);
+    {
+        // Чужая подмена sdk в основной программе, а игра запускает свои программы: подпрограммы её не получат.
+        bool subTargets = false;
+        for (const auto& l : d_.programs) subTargets |= l.index > 0 && l.target;
+        if (subTargets && d_.sdk.swapPresent && !d_.sdk.swapOurs) issue(tr("programs/foreign_swap_issue"), colText(), 18);
+    }
+    // Многопрограммная игра, найдена NCA другой программы — не взята (findProgramNca); иначе — флаг, как раньше.
+    if (d_.programIdMismatch)
+        issue(tr(d_.programFound ? "state/program_mismatch" : "state/program_rejected"), colText(), 18);
     if (!d_.coreOk && !d_.coreError.empty()) issue(trf("state/core_failed", trText(d_.coreError)), colSub(), 17);
 
     if (d_.exefs.needKeys) {
@@ -250,6 +301,50 @@ void GameActivity::buildState(brls::Box* parent) {
         issue(trf("state/raw_failed", tr("state/raw_step_" + step), code), colText(), 18);
         if (d_.exefs.rawPersonalized) issue(tr("state/raw_personalized"), colSub(), 17);
         issue(tr("state/raw_send_logs"), colSub(), 17);
+    }
+    parent->addView(card);
+}
+
+void GameActivity::buildPrograms(brls::Box* parent) {
+    // Игра из нескольких программ (или остались папки её программ с нашей квитанцией): что каждой программе нужно и
+    // что в её папке atmosphere/contents/<program id>.
+    if (d_.programs.empty()) return;
+    auto* card = makeCard();
+    card->setId("programs_card");
+    card->addView(makeSectionTitle(tr("programs/title")));
+    const char* lk = d_.launchesPrograms == 1 ? "programs/launches_yes"
+                     : d_.launchesPrograms == 0 ? "programs/launches_no"
+                                                : "programs/launches_unknown";
+    auto* lead = makeLabel(tr(lk), 18, colSub());
+    lead->setMarginBottom(8);
+    card->addView(lead);
+    if (!d_.forecastPrograms.empty() || !d_.forecastNotChecked.empty()) {
+        // «Что исправит модуль» — по коду всех программ, которые игра запускает; непрочитанные названы.
+        auto* f = makeLabel(d_.forecastNotChecked.empty() ? tr("programs/forecast_all")
+                                                          : trf("programs/forecast_partial",
+                                                                std::to_string(d_.forecastNotChecked.size())),
+                            17, d_.forecastNotChecked.empty() ? colSub() : colWarn());
+        f->setMarginBottom(8);
+        card->addView(f);
+    }
+    for (const auto& l : d_.programs) {
+        const std::string name = l.index > 0    ? trf("programs/name_index", std::to_string(l.index))
+                                 : l.index == 0 ? tr("programs/name_main")
+                                                : tr("programs/name_left");
+        std::string what;
+        NVGcolor c = colText();
+        if (l.installed) {
+            what = l.module ? tr("programs/st_module") : tr("programs/st_swap");
+            const auto& m = d_.programs.front();   // сама игра (индекс 0)
+            c = (l.target && (l.module || !m.module) && (l.swap || !m.swap)) ? colOk() : colWarn();
+        } else if (l.target) {
+            what = tr("programs/st_none");
+            c = d_.partialInstall ? colWarn() : colText();
+        } else {
+            what = tr("programs/st_not_needed");
+            c = colSub();
+        }
+        card->addView(makeInfoLine(name, l.tid + " — " + what, c));
     }
     parent->addView(card);
 }
@@ -818,8 +913,13 @@ mk::app::GameActionsInput GameActivity::actionsInput() const {
     }
     s.swapNotNeeded = d_.sdk.advice.need == SdkNeed::NotNeeded;
     s.zbicUnpack = d_.zbicUnpack && !d_.zbicUnpackedOurs;
+    // Сжатие в других программах игры (она их запускает) — тоже работа установки.
+    if (!d_.zbicPrograms.empty() && mk::plat::zbicUnpackNeeded(d_.zbicNeed)) s.zbicUnpack = true;
     s.diagReport = reports_.diag;
     s.crashReport = reports_.crash;
+    s.partialInstall = d_.partialInstall;
+    s.othersInstalled = d_.otherProgramsInstalled;
+    s.programsNotChecked = !d_.forecastNotChecked.empty();
     return s;
 }
 
@@ -904,6 +1004,7 @@ void GameActivity::refreshActions() {
                           : a.reinstall == Reinstall::ToDebug ? "debug/will_debug"
                           : a.reinstall == Reinstall::ToPlain ? "debug/will_plain"
                           : a.reinstall == Reinstall::OtherMod ? "actions/why_other_mod"
+                          : a.reinstall == Reinstall::Partial  ? "programs/why_partial"
                                                                : "actions/why_other_sdk";
         auto* why = makeLabel(tr(key), 17, colWarn());
         why->setMarginTop(6);
@@ -917,8 +1018,9 @@ void GameActivity::refreshActions() {
         addSubLine(sc, reports_.lastWhen.empty() ? tr("debug/report_have_plain") : trf("debug/report_have", reports_.lastWhen),
                    colText(), 18);
         const std::string tid = row_.tid;
+        const std::vector<std::string> others = otherProgramTids(d_);
         auto* rep = makeButton(tr("debug/report_btn"), &brls::BUTTONSTYLE_BORDERED,
-                               [tid] { brls::Application::pushActivity(new DiagActivity(tid)); });
+                               [tid, others] { brls::Application::pushActivity(new DiagActivity(tid, others)); });
         rep->setId("diag_btn");
         rep->setHeight(48);
         addSubView(sc, rep);
@@ -967,7 +1069,11 @@ void GameActivity::startOperation(OpKind op, bool withSdk) {
     AliveToken alive = alive_;
     std::string sdkPath = withSdk ? selectedSdkPath() : std::string();
     // Чужую подмену sdk при установке не трогаем: план ядра всё равно откажет, но не предлагаем.
-    if (d_.sdk.swapPresent && !d_.sdk.swapOurs && op == OpKind::Install) sdkPath.clear();
+    // Игра запускает свои программы: выбранная sdk пойдёт только в подпрограммы (основную с чужой подменой модель не
+    // трогает) — выбор не сбрасываем.
+    bool subTargets = false;
+    for (const auto& l : d_.programs) subTargets |= l.index > 0 && l.target;
+    if (d_.sdk.swapPresent && !d_.sdk.swapOurs && op == OpKind::Install && !subTargets) sdkPath.clear();
     const bool debug = (op == OpKind::Install) && debug_;
     const bool removal = (op == OpKind::Uninstall || op == OpKind::SdkUnswap);
     brls::Application::pushActivity(

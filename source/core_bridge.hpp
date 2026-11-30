@@ -36,6 +36,22 @@ struct CheckKeys {
     std::string key;          // признак содержимого игры (plat::contentKeyOf); пусто — кэш не читается и не пишется
     std::string fw, ams;      // прошивка и Atmosphère — от них зависит, как открывается exefs
     bool useCache = true;     // false — мимо кэша (Y «Обновить»); свежий результат перезаписывает кэш
+    // Записей Program у игры (ncm). Больше одной — проверка узнаёт и «игра запускает свои программы» (импорт
+    // ExecuteProgram) и пишет это в кэш; запись кэша без этого поля тогда — промах. 1 — всё как раньше.
+    size_t programCount = 1;
+    // Другие программы игры (индекс > 0; только при programCount > 1). Игра запускает свои программы — прогноз
+    // строится по объединению их кода с индексом 0: exefs каждой открывается по очереди (одна в памяти; устройство
+    // mkexefs: одно — перед первой закрывается exefs индекса 0). Не открылась — «не проверено» (на странице), в кэш не
+    // пишется. Пусто — прогноз только по индексу 0 (как раньше).
+    struct Program {
+        uint64_t id = 0;
+        std::string tid;
+        int index = 0;
+        std::function<bool(plat::ExefsReport&)> open;
+    };
+    std::vector<Program> programs;
+    std::function<void()> closeMain;      // закрыть exefs индекса 0
+    std::function<void()> closeProgram;   // закрыть exefs программы после чтения
 };
 
 // Проверка игры для экрана (ТОЛЬКО показ; план и запись кэш не читают). Квитанция — живьём; ZBIC, своя sdk игры и
@@ -59,21 +75,51 @@ void clearMemoryCache();
 // atmosphere/contents/<TID> (только для показа).
 std::vector<app::ModLine> findMods(const GameCtx& g);
 
-// План операции (ничего не пишет). Последний план запоминается внутри моста и исполняется applyPending.
-// unpackZbic — решение mk::zbic_need; debugBuild — диагностический вариант модуля из описи romfs.
+// Игра из нескольких программ (The Long Dark: …C000 запускает …C002): план — на каждую программу, g — её program id
+// и папка atmosphere/contents/<program id>.
+struct PlanOpts {
+    bool append = false;       // добавить к набору планов (следующая программа); false — набор = этот план
+    bool keepPlan = true;      // держать план до записи; false — запомнить входы и строки, при записи построить заново
+                               // и сверить строки (план подпрограммы с несжатым ZBIC не держится в памяти)
+    bool subprogram = false;   // подпрограмма (индекс 1…0xFF): program id в main.npdm обязан совпасть с папкой
+                               // (FAIL), ZBIC — только если сжата она сама, строки «мод не задан» нет
+};
+
+// План операции (ничего не пишет). План запоминается внутри моста (набор планов по программам) и исполняется
+// applyPending. unpackZbic — решение mk::zbic_need (у подпрограммы — правило, сжатие проверяется по её коду);
+// debugBuild — диагностический вариант модуля из описи romfs.
 app::PlanView makePlan(app::OpKind op, const GameCtx& g, const std::string& modPath, const std::string& sdkPath,
-                       bool unpackZbic, bool debugBuild);
+                       bool unpackZbic, bool debugBuild, const PlanOpts& po = {});
+// Сбросить набор планов; program id в наборе — в порядке записи.
+void clearPending();
+std::vector<uint64_t> pendingPrograms();
+// План программы будет строиться заново при записи (keepPlan = false) — нужна её смонтированная exefs.
+bool pendingNeedsExefs(uint64_t programId);
 
 using ProgressFn = std::function<void(size_t index, size_t total, const app::PlanItem& item)>;
 // swapped (необязательно): запись прошла без замечаний и положила подмену sdk — какой файл лёг в exefs/sdk (опознан
 // при плане; исполнитель сверяет, что лёг байт в байт). Модель кладёт это в кэш показа подмены (games.json), чтобы
 // страница игры после операции не читала только что записанный файл целиком. Иначе swapped->isNso = false.
+// Исполняет план программы g.titleId из набора (и убирает его оттуда); план подпрограммы сначала строится заново
+// (exefs программы смонтирована) — строки разошлись с показанными — ошибка app/error/plan_changed, ничего не пишется.
 app::ApplyView applyPending(const GameCtx& g, const ProgressFn& progress, SdkProbe* swapped = nullptr);
 
 // «Собрать логи для отправки» (mk::logs): отчёты diag/gfx игры, последний отчёт Atmosphère о падении, паспорт,
 // квитанция -> sdmc:/switch/<APP>/logs/<Игра> v<версия>/ и .zip рядом. write=false — только список (предпросмотр).
 // appTexts — тексты приложения в сборку ({имя, текст}: журнал чтения exefs «exefs-read.txt»).
+// programTids — другие программы игры (их отчёты, падения, паспорта модуля и квитанции — в ту же сборку).
 app::LogsView collectLogs(const GameCtx& g, const std::string& gameName, const std::string& passportText, bool write,
-                          const std::vector<std::pair<std::string, std::string>>& appTexts = {});
+                          const std::vector<std::pair<std::string, std::string>>& appTexts = {},
+                          const std::vector<std::string>& programTids = {});
+
+// Игра запускает свои программы: импорт ExecuteProgram в NSO смонтированной exefs (кроме sdk). Читает модули целиком.
+bool exefsLaunchesPrograms();
+// Папки подпрограмм игры g (atmosphere/contents/<база+1…база+0xFF>) с нашей квитанцией (game_tid = имя папки).
+std::vector<std::string> ourSubprograms(const GameCtx& g);
+// Квитанция в atmosphere/contents/<tid>: есть ли папка, наша ли (game_tid = tid), стоит ли модуль и наша подмена.
+struct ReceiptBrief {
+    bool dirExists = false, ours = false, module = false, swap = false;
+};
+ReceiptBrief receiptBrief(const std::string& tid);
 
 }  // namespace mk::bridge

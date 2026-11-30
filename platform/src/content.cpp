@@ -8,9 +8,12 @@
 // наличие rights id.
 #include "platform/content.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <mk/program.hpp>
 
 #include "platform/log.hpp"
 #include "platform/service_lock.hpp"
@@ -89,10 +92,125 @@ std::string hosVersionText(uint32_t v) {
     return buf;
 }
 
+namespace {
+
+// program id из заголовка по content id — чтобы список игр не читал заголовок при каждом проходе (под serviceMutex).
+std::map<std::string, uint64_t> g_headerProgramId;
+// Последняя строка выбора программы по appId — для exefs-read.txt (под serviceMutex).
+std::map<uint64_t, std::string> g_selectNote;
+
+std::string contentIdHex(const NcmContentId& cid) {
+    char buf[3];
+    std::string s;
+    for (int i = 0; i < 0x10; ++i) {
+        std::snprintf(buf, sizeof(buf), "%02x", cid.c[i]);
+        s += buf;
+    }
+    return s;
+}
+
+// program id из заголовка NCA (кэш по content id). false — заголовок не прочитан.
+bool headerProgramId(NcmStorageId storage, const NcmContentId& cid, uint64_t& pid) {
+    const std::string k = contentIdHex(cid);
+    auto it = g_headerProgramId.find(k);
+    if (it != g_headerProgramId.end()) {
+        pid = it->second;
+        return true;
+    }
+    ProgramNca probe;
+    probe.found = true;
+    probe.storage = storage;
+    probe.contentId = cid;
+    NcaHeaderInfo hdr;
+    if (!readProgramNcaHeader(probe, hdr)) return false;
+    pid = hdr.programId;
+    g_headerProgramId[k] = pid;
+    return true;
+}
+
+// Записей Program в cnmt записи key (мультипрограммная игра — больше одной). -1 — не узнали.
+int countPrograms(NcmStorageId storage, const NcmContentMetaKey& key) {
+    NcmContentMetaDatabase db;
+    if (R_FAILED(ncmOpenContentMetaDatabase(&db, storage))) return -1;
+    int n = 0;
+    NcmContentInfo infos[16];
+    for (s32 start = 0;; start += 16) {
+        s32 written = 0;
+        if (R_FAILED(ncmContentMetaDatabaseListContentInfo(&db, &written, infos, 16, &key, start))) {
+            n = -1;
+            break;
+        }
+        for (s32 i = 0; i < written; ++i)
+            if (infos[i].content_type == NcmContentType_Program) ++n;
+        if (written < 16) break;
+    }
+    ncmContentMetaDatabaseClose(&db);
+    return n;
+}
+
+}  // namespace
+
+bool listProgramOffsets(uint64_t appId, std::vector<uint8_t>& out) {
+    out.clear();
+    const uint64_t baseId = mk::program::application_base(appId);
+    const uint64_t patchId = mk::program::patch_id(appId);
+    ServiceLock lock(serviceMutex());
+    struct Hit {
+        bool found = false;
+        NcmStorageId storage = NcmStorageId_None;
+        NcmContentMetaKey key{};
+    };
+    Hit patch, base;   // как в findProgramNca: последняя версия патча, иначе база
+    for (NcmStorageId sid : kStorages) {
+        NcmContentMetaDatabase db;
+        if (R_FAILED(ncmOpenContentMetaDatabase(&db, sid))) continue;
+        NcmContentMetaKey k{};
+        if (latestKey(&db, patchId, k) && (!patch.found || k.version > patch.key.version)) patch = {true, sid, k};
+        if (!base.found && latestKey(&db, baseId, k)) base = {true, sid, k};
+        ncmContentMetaDatabaseClose(&db);
+    }
+    for (const Hit* h : {&patch, &base}) {
+        if (!h->found) continue;
+        NcmContentMetaDatabase db;
+        if (R_FAILED(ncmOpenContentMetaDatabase(&db, h->storage))) continue;
+        NcmContentInfo infos[16];
+        bool ok = true;
+        std::vector<uint8_t> v;
+        for (s32 start = 0;; start += 16) {
+            s32 written = 0;
+            if (R_FAILED(ncmContentMetaDatabaseListContentInfo(&db, &written, infos, 16, &h->key, start))) {
+                ok = false;
+                break;
+            }
+            for (s32 i = 0; i < written; ++i)
+                if (infos[i].content_type == NcmContentType_Program) v.push_back(infos[i].id_offset);
+            if (written < 16) break;
+        }
+        ncmContentMetaDatabaseClose(&db);
+        if (!ok || v.empty()) continue;
+        std::sort(v.begin(), v.end());
+        v.erase(std::unique(v.begin(), v.end()), v.end());
+        out = std::move(v);
+        MK_LOG("content: %016lX programs in %s v%u: %zu", appId, h == &patch ? "patch" : "base", h->key.version,
+               out.size());
+        return true;
+    }
+    return false;
+}
+
+std::string programSelectNote(uint64_t appId) {
+    ServiceLock lock(serviceMutex());
+    auto it = g_selectNote.find(appId);
+    return it != g_selectNote.end() ? it->second : std::string();
+}
+
 bool findProgramNca(uint64_t appId, ProgramNca& out) {
     out = ProgramNca{};
-    const uint64_t baseId = appId & ~0x1FFFULL;
-    const uint64_t patchId = baseId | 0x800ULL;  // [Г] id патча = id приложения + 0x800 (так же у TorrentShopNX)
+    const uint64_t baseId = mk::program::application_base(appId);
+    const uint64_t patchId = mk::program::patch_id(appId);  // [Г] id патча = id приложения + 0x800 (так же у TorrentShopNX)
+    // Запускаемая программа — appId (индекс 0: program id = id приложения); её запись Program — по id_offset.
+    const std::optional<uint8_t> idOffset = mk::program::id_offset_for(appId);
+    const mk::program::Lookup first = mk::program::first_lookup(idOffset, hosversionAtLeast(5, 0, 0));
 
     ServiceLock lock(serviceMutex());
 
@@ -122,8 +240,29 @@ bool findProgramNca(uint64_t appId, ProgramNca& out) {
         if (!h->found) continue;
         NcmContentMetaDatabase db;
         if (R_FAILED(ncmOpenContentMetaDatabase(&db, h->storage))) continue;
+        mk::program::SelectNote note;
+        note.expected = appId;
+        note.id_offset = idOffset;
+        note.patch = (h == &patch);
+        note.version = h->key.version;
         NcmContentId cid{};
-        Result rc = ncmContentMetaDatabaseGetContentIdByType(&db, &cid, &h->key, NcmContentType_Program);
+        Result rc = 1;
+        if (first == mk::program::Lookup::ByIdOffset) {
+            rc = ncmContentMetaDatabaseGetContentIdByTypeAndIdOffset(&db, &cid, &h->key, NcmContentType_Program,
+                                                                     *idOffset);
+            note.used = mk::program::Lookup::ByIdOffset;
+            if (R_FAILED(rc)) {
+                // Запасной путь — прежний вызов по типу (ncm отдаёт Program с наименьшим id_offset); сверка ниже.
+                MK_LOG("content: %016lX GetContentIdByTypeAndIdOffset(%u) rc=0x%X — fallback by type", appId,
+                       static_cast<unsigned>(*idOffset), rc);
+                note.rc_id_offset = rc;
+                note.fell_back = true;
+            }
+        }
+        if (first == mk::program::Lookup::ByType || R_FAILED(rc)) {
+            rc = ncmContentMetaDatabaseGetContentIdByType(&db, &cid, &h->key, NcmContentType_Program);
+            note.used = mk::program::Lookup::ByType;
+        }
         u32 rsv = 0;
         const bool rsvOk = R_SUCCEEDED(ncmContentMetaDatabaseGetRequiredSystemVersion(&db, &rsv, &h->key));
         ncmContentMetaDatabaseClose(&db);
@@ -152,17 +291,47 @@ bool findProgramNca(uint64_t appId, ProgramNca& out) {
         }
         if (!located) continue;
 
+        // Сверка program id из заголовка — только на запасном пути (по типу): по id_offset ncm отдал ровно ту запись,
+        // и список игр не читает заголовок лишний раз. Другая программа мультипрограммной игры — не берём (ни патч,
+        // ни базу: база при установленном патче — не то, что запускается); у однопрограммной — как до сверки.
+        uint64_t hdrPid = 0;
+        if (mk::program::header_check_needed(note.used)) {
+            note.header_read = headerProgramId(out.storage, cid, hdrPid);
+            note.header_program_id = hdrPid;
+            if (mk::program::verify(appId, note.header_read, hdrPid) == mk::program::Verdict::Mismatch)
+                note.program_count = countPrograms(h->storage, h->key);
+        }
+        note.decision = mk::program::decide(appId, note.used, note.header_read, hdrPid, note.program_count);
+        out.selectNote = mk::program::note_text(note);
+        g_selectNote[appId] = out.selectNote;
+        MK_LOG("content: %016lX %s", appId, out.selectNote.c_str());
+        out.programMismatch = note.decision.mismatch;
+        out.mismatchProgramId = note.decision.mismatch ? hdrPid : 0;
+        if (!note.decision.take) {
+            out.path.clear();
+            out.storage = NcmStorageId_None;
+            return false;
+        }
+
         out.found = true;
         out.fromPatch = (h == &patch);
         out.key = h->key;
         out.contentId = cid;
         out.rsvKnown = rsvOk;
         out.requiredSystemVersion = rsv;
+        out.programId = note.decision.program_id;
+        out.programChecked = (note.decision.verdict == mk::program::Verdict::Exact ||
+                              note.decision.verdict == mk::program::Verdict::Match);
         MK_LOG("content: %016lX program NCA from %s v%u storage=%d rsv=%s", appId, out.fromPatch ? "patch" : "base",
                h->key.version, static_cast<int>(out.storage), rsvOk ? hosVersionText(rsv).c_str() : "?");
         return true;
     }
     MK_LOG("content: %016lX program NCA not found (base=%d patch=%d)", appId, base.found, patch.found);
+    char buf[112];
+    std::snprintf(buf, sizeof(buf), "select program=%016lX: program NCA not found (base=%d patch=%d)", appId,
+                  base.found, patch.found);
+    out.selectNote = buf;
+    g_selectNote[appId] = out.selectNote;
     return false;
 }
 

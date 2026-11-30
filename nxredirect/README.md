@@ -82,11 +82,22 @@ date the module wrote one file to the card root (`sd:/nxredirect-diag.txt`, `sd:
 `diag-NNNN.txt` (variants with `-DNXR_DIAG`, `src/nxr_watch.hpp`): the header, then the first 60 file opens and 24
 romfs mounts in detail (unchanged format), then a **live part** that the module's own thread rewrites in place every
 ~2 s (`WriteFile` + `SetFileSize`, no delete or rename): file-open counters, the last 96 events from a lock-free ring
-(the hooks only write to memory: no svc, no locks, no IPC), the modules (base .. end of code), and a **hang watchdog**:
+(the hooks only write to memory: no svc, no locks, no IPC), the modules (base .. end of code, GNU build-id — first 16
+bytes, any note length: Unity games have a 16-byte one), and a **hang watchdog**:
 every ~2 s only the **main** thread is paused for a moment to read its PC/LR and frame-pointer chain (as `module+offset`,
 like an Atmosphère crash report); other game threads (from `nn::os::StartThread`) are not touched at all unless the main
-thread's PC and LR have not changed for 10 s — then a `!!! ПОДОЗРЕНИЕ НА ЗАВИСАНИЕ` block and a snapshot of all threads,
-once per episode and at most every 30 s while it lasts. Threads are sampled with `svcSetThreadActivity` (0x32) + `svcGetThreadContext3` (0x33) from
+thread's signature — PC, LR and a hash of the top 4 return addresses — has not changed for 10 s (PC and LR alone are the
+same inside nnSdk's common wait wrapper) — then a `!!! ПОДОЗРЕНИЕ НА ЗАВИСАНИЕ` block and a snapshot of all threads,
+once per episode and at most every 10 s while it lasts (before 29.11.2026 — 30 s). A thread sitting on a wait svc
+(0x18, 0x1A, 0x1C, 0x34; found as `svc #imm` at PC or PC-4) gets a line with the svc, x0–x3 (zero inside a svc: the
+Mesosphère kernel returns only x19–x28), x19/x20 and 16 raw bytes at the key; threads waiting on the same object are
+grouped (`W1`, …). In the snapshot cycle the main thread and its group also get x0–x3, x19–x28 and 32 bytes at every
+register that points into readable read-write (data/heap) memory, checked with `svcQueryMemory` first. A thread with
+one sample says `первая выборка` instead of `0.000 с`. If the game imports `nn::oe::ExecuteProgram` (The Long Dark
+does), the diagnostic module hooks it (one more trampoline, diagnostic variants only) and writes
+`!!! ExecuteProgram: игра запускает свою программу index N (размер параметра M)` to the ring and straight into the
+report file (flushed) before passing the call on — the game's process ends right after it. The header's `BuildID=` is filled for 16-byte ids too
+(zero-padded to 20 bytes, as the NSO `ModuleId`). Threads are sampled with `svcSetThreadActivity` (0x32) + `svcGetThreadContext3` (0x33) from
 the module's thread only; both are in the stock `main.npdm` of the five checked games, no new rights are added. Since
 they are not guaranteed for every game, the module first reads the game's `atmosphere/contents/<TID>/exefs/main.npdm`
 from the card and parses the ACI0/ACID svc masks: no 0x25, 0x32 or 0x33 (or no file) — the watchdog stays off
@@ -135,9 +146,19 @@ bash nxredirect/build-romfs-modules.sh ~/nxr-out autofix                 # од�
 каждые ~2 с (`WriteFile` + `SetFileSize`, без удаления и переименования): счётчики открытий, последние 96 событий
 кольца (хуки пишут только в память, без svc, замков и IPC), модули (база .. конец кода) и **сторож зависания**: каждые
 ~2 с на мгновение на паузу ставится только **главный** поток — его PC/LR и цепочка кадров («модуль+смещение», как в
-отчёте Atmosphère); остальные потоки игры (из `nn::os::StartThread`) не трогаются вовсе, пока PC и LR главного не
-простоят 10 с — тогда блок `!!! ПОДОЗРЕНИЕ НА ЗАВИСАНИЕ` и снимок всех потоков, раз на эпизод и не чаще раза в 30 с,
-пока он длится. Выборка —
+отчёте Atmosphère); остальные потоки игры (из `nn::os::StartThread`) не трогаются вовсе, пока сигнатура главного —
+PC, LR и хеш 4 верхних адресов возврата — не простоит 10 с (одни PC и LR внутри общей обёртки ожидания nnSdk одинаковы
+при любом ожидании) — тогда блок `!!! ПОДОЗРЕНИЕ НА ЗАВИСАНИЕ` и снимок всех потоков, раз на эпизод и не чаще раза в
+10 с, пока он длится (до 29.11.2026 — 30 с). Поток на svc ожидания (0x18, 0x1A, 0x1C, 0x34; `svc #imm` по PC или
+PC-4) — строка с svc, x0–x3 (у потока внутри svc ядро Mesosphère отдаёт только x19–x28 — они нули), x19/x20 и 16
+байт сырым hex у ключа; потоки, ждущие один объект, — группой (`W1`, …). В цикле снимка у главного и его группы —
+ещё x0–x3, x19–x28 и по 32 байта по каждому регистру, указывающему в читаемую память данных/кучи (права R и W,
+проверка `svcQueryMemory` до чтения). Модули — с GNU build-id (первые 16 байт; запись любой длины — у Unity-игр id
+16 байт); в шапке `BuildID=` — и для 16-байтового id (дополнен нулями до 20 байт, как `ModuleId` NSO). Поток с одной
+выборкой — «первая выборка», а не «0.000 с». Если игра импортирует `nn::oe::ExecuteProgram` (The Long Dark —
+да), отладочный модуль перехватывает его (ещё один трамплин, только отладочные варианты) и пишет
+«!!! ExecuteProgram: игра запускает свою программу index N (размер параметра M)» в кольцо и сразу в файл отчёта (со
+сбросом) до передачи вызова дальше — после него процесс игры завершается. Выборка —
 `svcSetThreadActivity` (0x32) + `svcGetThreadContext3` (0x33) только из своего потока; оба есть в родном `main.npdm`
 пяти проверенных игр, новых прав модуль не просит. У всех игр они не гарантированы, поэтому модуль сначала читает
 `atmosphere/contents/<TID>/exefs/main.npdm` игры с карты и разбирает маски svc в ACI0/ACID: нет 0x25, 0x32 или 0x33

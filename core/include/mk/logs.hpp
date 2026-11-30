@@ -72,6 +72,9 @@ struct BundleInput {
     std::string stamp;                  // ГГГГММДД-ЧЧММСС (IClock::stamp)
     // Тексты приложения в сборку: {имя файла, текст} — например «exefs-read.txt» (журнал чтения кода игры).
     std::vector<std::pair<std::string, std::string>> app_texts;
+    // Другие программы игры (…C001, …C002 — игра запускает их сама): их отчёты diag/gfx, последний отчёт о падении,
+    // паспорт модуля и квитанция — в ту же сборку, имена с program id. Пусто — сборка как раньше.
+    std::vector<std::string> program_tids;
 };
 struct BundleItem {
     std::string name;                        // имя внутри папки игры: diag-0005.txt, crash-<имя>.log, passport.txt …

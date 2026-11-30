@@ -42,8 +42,9 @@ struct ExefsReport {
 const char* exefsViaName(ExefsVia v);
 
 // Журнал последней попытки открыть exefs программы (строки шагов с кодами; ключей нет). Нет записи по
-// programId — журнал последней попытки вообще; не было попыток — "".
-std::string exefsJournalFor(uint64_t programId);
+// programId — журнал последней попытки вообще (exactOnly — тогда ""; так при странице из кэша, чтобы не подмешать
+// журнал чужой игры); не было попыток — "".
+std::string exefsJournalFor(uint64_t programId, bool exactOnly = false);
 
 // Одна открытая exefs на процесс (устройство «mkexefs:»). Закрывается в деструкторе.
 class ExefsMount {

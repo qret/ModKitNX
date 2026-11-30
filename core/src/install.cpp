@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "mk/install.hpp"
 #include "mk/npdm.hpp"
+#include "mk/program.hpp"
 #include "mk/sdk.hpp"
 
 #include <algorithm>
@@ -208,6 +209,10 @@ Prep prepare(Env& env, const InstallOptions& opt, Texts& warnings) {
         uint64_t dummy;
         if (!parse_tid(t, dummy))
             throw Error("FAIL_BAD_TID", "TitleID должен быть 16 шестнадцатеричными цифрами: " + opt.tid, {opt.tid});
+        if (t != tn && opt.require_npdm_tid)
+            throw Error("FAIL_PROGRAM_ID_MISMATCH", "program id в main.npdm программы (" + tn + ") не совпадает с её "
+                                                    "папкой " + t + " — exefs другой программы; ничего не ставлю",
+                        {t, tn});
         if (t != tn)
             warnings.add("заданный TitleID " + t + " не совпадает с тем, что в main.npdm игры (" + tn +
                              "); беру заданный — проверьте, что exefs от этой игры", "warn/tid_mismatch", {t, tn});
@@ -297,6 +302,41 @@ std::string module_variant(bool autofix, bool diag, bool diag_gfx, bool early) {
 
 std::string title_dir_of(const std::string& dest, const std::string& tid) {
     return path_join(path_join(path_join(dest, "atmosphere"), "contents"), upper(tid));
+}
+
+bool exefs_launches_programs(Env& env, const std::string& exefs) {
+    for (const auto& e : env.fs.list_dir(exefs)) {
+        if (e.is_dir || e.name == "sdk" || e.name == "main.npdm") continue;
+        std::vector<std::string> imports;
+        try {
+            imports = nso_flat_imports(parse_nso_flat(env.fs.read_file(path_join(exefs, e.name))));
+        } catch (const Error&) {
+            continue;   // не NSO
+        }
+        if (program::imports_execute_program(imports)) return true;
+    }
+    return false;
+}
+
+std::vector<std::string> our_subprogram_tids(Env& env, const std::string& dest, const std::string& app_tid) {
+    std::vector<std::string> out;
+    uint64_t app = 0;
+    if (!parse_tid(upper(app_tid), app)) return out;
+    const std::string contents = path_join(path_join(dest, "atmosphere"), "contents");
+    if (!env.fs.is_dir(contents)) return out;
+    for (const auto& e : env.fs.list_dir(contents)) {
+        if (!e.is_dir) continue;
+        const std::string t = upper(e.name);
+        uint64_t pid = 0;
+        if (t.size() != 16 || !parse_tid(t, pid) || !program::is_subprogram_of(app, pid)) continue;
+        const ReceiptRead r = read_receipt(env, title_dir_of(dest, t));
+        if (!r.sane() || !r.data.contains("game_tid") || !r.data["game_tid"].is_string() ||
+            upper(r.data["game_tid"].get<std::string>()) != t)
+            continue;
+        out.push_back(t);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
 }
 
 std::pair<std::string, std::string> classify_nso(const Bytes& raw) {

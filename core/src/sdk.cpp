@@ -313,6 +313,51 @@ ForecastGame forecast_game(Env& env, const std::string& exefs, ForecastSdk* own_
     return g;
 }
 
+void merge_forecast_game(ForecastGame& into, const ForecastGame& other, const std::string& label) {
+    auto tag = [&label](const std::string& m) { return m + "@" + label; };
+    auto add_unique = [](std::vector<std::string>& v, const std::string& x) {
+        if (std::find(v.begin(), v.end(), x) == v.end()) v.push_back(x);
+    };
+    // Закрытые модулями символы — до слияния импортов (нужны импорты каждой программы по отдельности).
+    std::set<std::string> closed;
+    auto ok_in = [](const ForecastGame& g, const std::string& s) {
+        return !g.all_imports.count(s) || g.module_exports.count(s);
+    };
+    for (const auto& s : into.module_exports)
+        if (ok_in(other, s)) closed.insert(s);
+    for (const auto& s : other.module_exports)
+        if (ok_in(into, s)) closed.insert(s);
+    into.module_exports = std::move(closed);
+    if (other.version && (!into.version || *other.version > *into.version)) into.version = other.version;
+    if (!into.vulkan && other.vulkan) {
+        into.vulkan = true;
+        into.vulkan_module = tag(other.vulkan_module);
+    }
+    into.opengl = into.opengl || other.opengl;
+    for (const auto& [s, who] : other.imports)
+        for (const auto& m : who) add_unique(into.imports[s], tag(m));
+    for (const auto& [s, gi] : other.all_imports) {
+        auto it = into.all_imports.find(s);
+        if (it == into.all_imports.end()) {
+            GameImport n;
+            n.weak = gi.weak;
+            for (const auto& m : gi.importers) n.importers.push_back(tag(m));
+            into.all_imports[s] = std::move(n);
+        } else {
+            it->second.weak = it->second.weak && gi.weak;
+            for (const auto& m : gi.importers) add_unique(it->second.importers, tag(m));
+        }
+    }
+    for (const auto& m : other.modules) into.modules.push_back(tag(m));
+    for (const auto& m : other.gnu_hash_modules) into.gnu_hash_modules.push_back(tag(m));
+    for (const auto& [s, stub] : other.own_sdk) into.own_sdk.emplace(s, stub);
+    // Своей sdk у программы нет вовсе (SDK_ABSENT) — пробелы считаются по sdk основной; сбрасывает только сбой чтения.
+    if (into.own_sdk_ok && !other.own_sdk_ok && other.own_sdk_error != "SDK_ABSENT") {
+        into.own_sdk_ok = false;
+        into.own_sdk_error = other.own_sdk_error;
+    }
+}
+
 ForecastSdk forecast_sdk(Env& env, const std::string& sdk_path) { return forecast_sdk_of(load(env, sdk_path)); }
 
 ForecastSdk forecast_sdk_of(const NsoImage& sdk) {

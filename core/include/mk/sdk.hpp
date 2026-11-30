@@ -151,6 +151,14 @@ RoFixForecast forecast_ro_fix(const ForecastGame& game, const ForecastSdk& sdk);
 // own_side — не nullptr: сюда же сторона своей sdk игры (как forecast_sdk) из того же прочитанного образа exefs/sdk
 // (своя sdk игры читается один раз, а не трижды); не прочиталась — own_side не трогается.
 ForecastGame forecast_game(Env& env, const std::string& exefs, ForecastSdk* own_side = nullptr);
+// Игра из нескольких программ, которая запускает свои программы (The Long Dark: …C000 → …C002): прогноз по
+// объединению — в into добавляется сторона другой программы (её exefs прочитан forecast_game). Модули и
+// импортёры другой программы — с меткой («main» → «main@<label>»), чтобы было видно, чей импорт. Версия — наибольшая;
+// vulkan/opengl — любая; импорты — объединение (сильный хоть у одной — сильный); экспорт модуля закрывает импорт
+// только в своей программе (каждая — свой процесс): символ в module_exports, только если каждая программа, которая
+// его импортирует, сама его и даёт; своя sdk у программ общая: own_sdk объединяется, own_sdk_ok сбрасывает только сбой
+// чтения sdk другой программы (у неё sdk нет вовсе — SDK_ABSENT — пробелы считаются по sdk основной).
+void merge_forecast_game(ForecastGame& into, const ForecastGame& other, const std::string& label);
 ForecastSdk forecast_sdk(Env& env, const std::string& sdk_path);
 ForecastSdk forecast_sdk_of(const NsoImage& sdk);   // то же по уже прочитанному образу
 ModuleForecast forecast_fixes(const ForecastGame& game, const ForecastSdk& sdk);

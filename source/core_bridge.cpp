@@ -10,12 +10,14 @@
 #include <mk/mod.hpp>
 #include <mk/nso.hpp>
 #include <mk/plan.hpp>
+#include <mk/program.hpp>
 #include <mk/receipt.hpp>
 #include <mk/sdk.hpp>
 #include <mk/zbic.hpp>
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cctype>
 #include <map>
 #include <mutex>
@@ -124,8 +126,18 @@ struct Pending {
     mk::Plan plan;
     std::optional<mk::SdkFile> swapAfter;   // подмена sdk после установки — план строится заново после записи
     std::optional<mk::SdkFile> swapFile;    // какой файл ляжет в exefs/sdk (одна подмена или подмена после установки)
+    // План подпрограммы (keepPlan = false) в памяти не держится — несжатые NSO ZBIC весят десятки МБ на программу:
+    // при записи он строится заново по тем же входам и обязан дать те же строки, что были показаны.
+    bool built = true;
+    app::OpKind op = app::OpKind::Install;
+    std::string modPath, sdkPath;
+    bool unpackZbic = false, debugBuild = false;
+    PlanOpts opts;
+    std::vector<std::string> lines;
 };
-Pending g_pending;
+// Набор планов: у однопрограммной игры — один (как раньше); у игры из нескольких программ — по программе, в порядке
+// записи. «План → запись» — по очереди, по одному.
+std::vector<Pending> g_pending;
 
 app::PlanView errorView(app::OpKind op, const std::string& code, app::Text text) {
     app::PlanView v;
@@ -282,6 +294,10 @@ void checkGame(const GameCtx& g0, const CheckKeys& k, const std::function<bool(p
     const std::string cpath = checkPathFor(g.tid);
     std::optional<C::GameCheck> c;
     if (k.useCache && !k.key.empty()) c = C::parse_game_check(C::read_cache_file(e, cpath), app, k.key, k.fw, k.ams);
+    // Игра из нескольких программ: запись кэша без признака «запускает свои программы» (прежняя версия) — промах;
+    // игра их запускает, а прогноз в записи — только по индексу 0 (версия до прогноза по всем программам) — промах.
+    if (c && k.programCount > 1 && !c->launches_programs) c.reset();
+    if (c && k.programCount > 1 && *c->launches_programs && !k.programs.empty() && !c->programs) c.reset();
 
     bool zbicOk = false, gameOk = false, cacheable = false, dirty = false;
     app::FixesBlock& b = d.fixes;
@@ -293,6 +309,54 @@ void checkGame(const GameCtx& g0, const CheckKeys& k, const std::function<bool(p
         d.exefsOpened = true;
         exefsFromJson(c->exefs, d.exefs);
         zbicOk = gameOk = true;
+        // Программы, чей код в прошлый раз не прочитался (отметка opened = false; отказ мог быть разовым — занято
+        // устройство exefs, отказ ncm): основная и прочитанные — из кэша, непрочитанные — живьём, по одной; прочитались —
+        // в прогноз и в запись кэша.
+        if (c->programs) {
+            for (auto& pc : *c->programs) {
+                if (pc.opened) continue;
+                auto it = std::find_if(k.programs.begin(), k.programs.end(),
+                                       [&](const CheckKeys::Program& p) { return p.tid == pc.tid; });
+                if (it == k.programs.end() || !it->open) continue;
+                const uint64_t t3 = plat::nowMs();
+                plat::ExefsReport rep;
+                bool opened = false;
+                if (it->open(rep)) {
+                    try {
+                        const std::vector<std::string> zf = mk::zbic_scan(e.fs, exefsRoot()).zbic_files;
+                        mk::ForecastSdk subOwn;
+                        const mk::ForecastGame sub = mk::forecast_game(e, exefsRoot(), &subOwn);
+                        // Своя sdk программы есть, но не прочиталась (сбой чтения, не «её нет») — как и полный путь,
+                        // в кэш это не закрепляем: остаётся «не прочитана», попробуем при следующем входе.
+                        if (!sub.own_sdk_ok && sub.own_sdk_error != "SDK_ABSENT")
+                            throw mk::Error(sub.own_sdk_error.empty() ? "SDK_UNREADABLE" : sub.own_sdk_error,
+                                            "своя sdk программы не прочиталась");
+                        // В кэше прогноз урезан (compact_game): слить с полной стороной программы и урезать заново;
+                        // своя sdk — объединение сторон; стороны найденных sdk посчитаются заново под новые импорты.
+                        const bool mainOwn = c->game.own_sdk_ok;   // своя sdk основной прочитана (не SDK_ABSENT)
+                        mk::ForecastGame g2 = c->game;
+                        mk::merge_forecast_game(g2, sub, pc.tid.size() >= 4 ? pc.tid.substr(pc.tid.size() - 4) : pc.tid);
+                        c->game = C::compact_game(g2);
+                        // Сторона своей sdk — только если она есть у основной (полный путь при SDK_ABSENT основной её
+                        // не ставит).
+                        if (sub.own_sdk_ok && mainOwn) {
+                            mk::ForecastSdk side = c->own_side ? *c->own_side : subOwn;
+                            for (const auto& [sym, stub] : subOwn.exports) side.exports.emplace(sym, stub);
+                            c->own_side = C::restrict_sdk(side, c->game);
+                        }
+                        c->by_sdk.clear();
+                        pc.zbic_files = zf;
+                        pc.exefs = exefsToJson(rep);
+                        pc.opened = opened = true;
+                        dirty = true;
+                    } catch (const mk::Error& ex) {
+                        MK_LOG("bridge: forecast program %s (retry): %s %s", pc.tid.c_str(), ex.code().c_str(), ex.what());
+                    }
+                }
+                if (k.closeProgram) k.closeProgram();
+                MK_LOG("model: step forecast program %s retry opened=%d %llu ms", pc.tid.c_str(), opened, plat::msSince(t3));
+            }
+        }
     } else {
         const uint64_t t1 = plat::nowMs();
         d.exefsOpened = openExefs && openExefs(d.exefs);
@@ -315,11 +379,18 @@ void checkGame(const GameCtx& g0, const CheckKeys& k, const std::function<bool(p
                 MK_LOG("bridge: zbic_scan %s: %s", ex.code().c_str(), ex.what());
             }
             const uint64_t t2 = plat::nowMs();
+            mk::ForecastGame full;
+            mk::ForecastSdk own;
             try {
-                mk::ForecastSdk own;
-                const mk::ForecastGame full = mk::forecast_game(e, exefsRoot(), &own);
+                full = mk::forecast_game(e, exefsRoot(), &own);
                 if (!full.own_sdk_ok) MK_LOG("bridge: sdk gaps: own sdk not read (%s) - not checked", full.own_sdk_error.c_str());
                 n.game = C::compact_game(full);   // и живьём, и из кэша — один и тот же урезанный вид
+                if (k.programCount > 1) {
+                    // Признак по всем импортам main/subsdkN (до урезания: своя sdk могла не прочитаться).
+                    bool launches = false;
+                    for (const auto& [sym, gi] : full.all_imports) launches |= mk::program::is_execute_program_symbol(sym);
+                    n.launches_programs = launches;
+                }
                 if (full.own_sdk_ok) n.own_side = C::restrict_sdk(own, n.game);
                 gameOk = true;
                 // Временный сбой чтения своей sdk (не «её нет») — в кэш не пишем, проверим в следующий раз.
@@ -329,14 +400,78 @@ void checkGame(const GameCtx& g0, const CheckKeys& k, const std::function<bool(p
                 MK_LOG("bridge: forecast_game %s: %s", ex.code().c_str(), ex.what());
             }
             MK_LOG("model: step forecast_game %s %llu ms", g.tid.c_str(), plat::msSince(t2));
+            if (k.programCount > 1 && !n.launches_programs) {
+                // Прогноз не прошёл (своя sdk не разобралась и т. п.) — признак всё равно по коду игры: иначе страница
+                // считала бы программы «не нужными», а план (живьём) ставил бы в них.
+                try {
+                    n.launches_programs = mk::exefs_launches_programs(e, exefsRoot());
+                } catch (const mk::Error& ex) {
+                    MK_LOG("bridge: launches_programs %s: %s", ex.code().c_str(), ex.what());
+                }
+            }
+            if (gameOk && n.launches_programs && *n.launches_programs && !k.programs.empty()) {
+                // Игра запускает свои программы: прогноз — по объединению кода всех программ (по одной в памяти).
+                if (k.closeMain) k.closeMain();
+                g.exefsOpen = false;   // дальше индекс 0 — по ModuleId из n.module_ids
+                std::vector<C::ProgramCheck> pcs;
+                bool all = true;
+                for (const auto& pr : k.programs) {
+                    const uint64_t t3 = plat::nowMs();
+                    C::ProgramCheck pc;
+                    pc.tid = pr.tid;
+                    pc.index = pr.index;
+                    plat::ExefsReport rep;
+                    const bool op = pr.open && pr.open(rep);
+                    pc.exefs = exefsToJson(rep);
+                    if (op) {
+                        try {
+                            pc.zbic_files = mk::zbic_scan(e.fs, exefsRoot()).zbic_files;
+                            const mk::ForecastGame sub = mk::forecast_game(e, exefsRoot());
+                            mk::merge_forecast_game(full, sub, pr.tid.size() >= 4 ? pr.tid.substr(pr.tid.size() - 4) : pr.tid);
+                            pc.opened = true;
+                        } catch (const mk::Error& ex) {
+                            MK_LOG("bridge: forecast program %s: %s %s", pr.tid.c_str(), ex.code().c_str(), ex.what());
+                        }
+                    }
+                    if (k.closeProgram) k.closeProgram();
+                    all &= pc.opened;
+                    MK_LOG("model: step forecast program %s opened=%d %llu ms", pr.tid.c_str(), pc.opened, plat::msSince(t3));
+                    pcs.push_back(std::move(pc));
+                }
+                n.game = C::compact_game(full);
+                n.own_side.reset();
+                if (full.own_sdk_ok) n.own_side = C::restrict_sdk(own, n.game);
+                n.programs = std::move(pcs);
+                // Программа не прочиталась — в кэш с отметкой opened = false (страница пишет «не проверено»): иначе
+                // каждый вход заново разжимал бы exefs всех программ. Перечитается по «Обновить» (мимо кэша) и при
+                // новом ключе содержимого.
+                if (!all) MK_LOG("bridge: forecast %s: some programs not read - cached as not checked", g.tid.c_str());
+                if (!full.own_sdk_ok && full.own_sdk_error != "SDK_ABSENT") cacheable = false;
+            }
             c = std::move(n);
         }
     }
 
     const bool receiptOk = inspectReceipt(e, g, d, (c && !g.exefsOpen) ? &c->module_ids : nullptr);
+    d.launchesPrograms = (c && c->launches_programs) ? (*c->launches_programs ? 1 : 0) : -1;
     if (c && zbicOk) {
         d.zbic = c->zbic;
         d.zbicFiles = c->zbic_files;
+    }
+    if (c && c->programs) {
+        // Прогноз по всем программам: какие вошли, какие не прочитались, где ZBIC.
+        for (const auto& pc : *c->programs) {
+            if (!pc.opened) {
+                d.forecastNotChecked.push_back(pc.tid);
+                d.notes.push_back(app::textOf("app/programs/forecast_not_checked", {pc.tid}));
+                continue;
+            }
+            d.forecastPrograms.push_back(pc.tid);
+            if (!pc.zbic_files.empty()) {
+                d.zbicPrograms.push_back(pc.tid);
+                d.zbicProgramFiles += pc.zbic_files.size();
+            }
+        }
     }
     if (c && c->own_side && c->own_side->known && c->own_side->version)
         d.sdk.exefsSdk = mk::version_text(*c->own_side->version);
@@ -460,80 +595,152 @@ std::vector<app::ModLine> findMods(const GameCtx& g) {
     return out;
 }
 
+namespace {
+
+// Строки плана — чтобы пересобранный при записи план подпрограммы сверить с показанным.
+std::vector<std::string> planLines(const app::PlanView& v) {
+    std::vector<std::string> out;
+    auto add = [&out](const app::Text& t) {
+        std::string s = t.key + "|" + t.fallback;
+        for (const auto& a : t.args) s += "|" + a;
+        out.push_back(std::move(s));
+    };
+    for (const auto& it : v.items) add(it.text);
+    for (const auto& w : v.warnings) add(w);
+    return out;
+}
+
+// Построить план одной программы (g — её program id и папка). Ничего не пишет. Ошибка ядра — исключение mk::Error,
+// ошибка приложения — v.ok = false с кодом.
+app::PlanView buildPlan(mk::Env& e, app::OpKind op, const GameCtx& g, const std::string& modPath,
+                        const std::string& sdkPath, bool unpackZbic, bool debugBuild, const PlanOpts& po,
+                        Pending& next) {
+    app::PlanView v;
+    v.op = op;
+    switch (op) {
+        case app::OpKind::Install: {
+            if (!g.exefsOpen) return appError(op, "no_exefs");
+            const ModuleChoice mods = chooseModules(debugBuild);
+            if (!mods.ok) return appError(op, "module_manifest_bad");
+            mk::InstallOptions opt;
+            opt.exefs = exefsRoot();
+            opt.dest = kDest;
+            opt.tid = g.tid;
+            opt.module = mods.main;
+            opt.module_early = mods.early;
+            opt.mod = modPath;
+            // Подпрограмма: ZBIC снимается, только если правило велит И её код сжат (у каждой программы свой main).
+            opt.zbic_fix = po.subprogram ? (unpackZbic && mk::zbic_scan(e.fs, exefsRoot()).zbic()) : unpackZbic;
+            opt.swapped_sdk = !sdkPath.empty() || e.fs.is_file(mk::title_dir_of(kDest, g.tid) + "/exefs/sdk");
+            opt.installed_by = "console";
+            opt.pipeline_version = mods.pipelineVersion;
+            // Квитанция называет вид сборки (diag, diag_gfx, module_variant) — по свойствам поставленного варианта.
+            opt.diag = mods.mainDiag;
+            opt.diag_gfx = mods.mainGfx;
+            // Подпрограмма: program id в её main.npdm обязан совпасть с папкой (иначе FAIL, не предупреждение).
+            opt.require_npdm_tid = po.subprogram;
+            const mk::InstallPlan p = mk::plan_install(e, opt);
+            addLines(v, p);
+            for (const auto& w : mods.warnings) v.warnings.push_back(w);
+            next.plan = p;
+            if (!sdkPath.empty()) {
+                // Подмена sdk вместе с установкой: показываем её план сейчас, исполняем — заново после записи
+                // установки (квитанция дописывается поверх уже записанной).
+                const auto f = mk::identify_sdk(e, sdkPath, "modkit");
+                if (!f || !f->nnsdk) return appError(op, "sdk_not_nnsdk");
+                const mk::Plan sp = mk::plan_swap_sdk(e, kDest, g.tid, *f);
+                addLines(v, sp);
+                next.swapAfter = *f;
+                next.swapFile = *f;
+            }
+            break;
+        }
+        case app::OpKind::Uninstall: {
+            const mk::Plan p = mk::plan_uninstall(e, kDest, g.tid);
+            addLines(v, p);
+            next.plan = p;
+            break;
+        }
+        case app::OpKind::SdkSwap: {
+            const auto f = mk::identify_sdk(e, sdkPath, "modkit");
+            if (!f || !f->nnsdk) return appError(op, "sdk_not_nnsdk");
+            const mk::Plan p = mk::plan_swap_sdk(e, kDest, g.tid, *f);
+            addLines(v, p);
+            next.plan = p;
+            next.swapFile = *f;
+            break;
+        }
+        case app::OpKind::SdkUnswap: {
+            const mk::Plan p = mk::plan_unswap_sdk(e, kDest, g.tid);
+            addLines(v, p);
+            next.plan = p;
+            break;
+        }
+    }
+    // Подпрограмме мод не ставится (только индексу 0) — строка ядра «мод не задан» здесь лишь путала бы.
+    if (po.subprogram) {
+        std::vector<app::Text> w;
+        for (auto& t : v.warnings)
+            if (t.key != "core/warn/no_mod") w.push_back(std::move(t));
+        v.warnings = std::move(w);
+    }
+    v.ok = true;
+    return v;
+}
+
+}  // namespace
+
+void clearPending() {
+    std::lock_guard<std::mutex> lock(g_mtx);
+    g_pending.clear();
+}
+
+bool pendingNeedsExefs(uint64_t programId) {
+    std::lock_guard<std::mutex> lock(g_mtx);
+    for (const auto& p : g_pending)
+        if (p.tid == programId) return !p.built;
+    return false;
+}
+
+std::vector<uint64_t> pendingPrograms() {
+    std::lock_guard<std::mutex> lock(g_mtx);
+    std::vector<uint64_t> v;
+    for (const auto& p : g_pending) v.push_back(p.tid);
+    return v;
+}
+
 app::PlanView makePlan(app::OpKind op, const GameCtx& g, const std::string& modPath, const std::string& sdkPath,
-                       bool unpackZbic, bool debugBuild) {
+                       bool unpackZbic, bool debugBuild, const PlanOpts& po) {
     mk::Env e = env();
     app::PlanView v;
     v.op = op;
     Pending next;
     next.tid = g.titleId;
     try {
-        switch (op) {
-            case app::OpKind::Install: {
-                if (!g.exefsOpen) return appError(op, "no_exefs");
-                const ModuleChoice mods = chooseModules(debugBuild);
-                if (!mods.ok) return appError(op, "module_manifest_bad");
-                mk::InstallOptions opt;
-                opt.exefs = exefsRoot();
-                opt.dest = kDest;
-                opt.tid = g.tid;
-                opt.module = mods.main;
-                opt.module_early = mods.early;
-                opt.mod = modPath;
-                opt.zbic_fix = unpackZbic;
-                opt.swapped_sdk = !sdkPath.empty() || e.fs.is_file(mk::title_dir_of(kDest, g.tid) + "/exefs/sdk");
-                opt.installed_by = "console";
-                opt.pipeline_version = mods.pipelineVersion;
-                // Квитанция называет вид сборки (diag, diag_gfx, module_variant) — по свойствам поставленного варианта.
-                opt.diag = mods.mainDiag;
-                opt.diag_gfx = mods.mainGfx;
-                const mk::InstallPlan p = mk::plan_install(e, opt);
-                addLines(v, p);
-                for (const auto& w : mods.warnings) v.warnings.push_back(w);
-                next.plan = p;
-                if (!sdkPath.empty()) {
-                    // Подмена sdk вместе с установкой: показываем её план сейчас, исполняем — заново после записи
-                    // установки (квитанция дописывается поверх уже записанной).
-                    const auto f = mk::identify_sdk(e, sdkPath, "modkit");
-                    if (!f || !f->nnsdk) return appError(op, "sdk_not_nnsdk");
-                    const mk::Plan sp = mk::plan_swap_sdk(e, kDest, g.tid, *f);
-                    addLines(v, sp);
-                    next.swapAfter = *f;
-                    next.swapFile = *f;
-                }
-                break;
-            }
-            case app::OpKind::Uninstall: {
-                const mk::Plan p = mk::plan_uninstall(e, kDest, g.tid);
-                addLines(v, p);
-                next.plan = p;
-                break;
-            }
-            case app::OpKind::SdkSwap: {
-                const auto f = mk::identify_sdk(e, sdkPath, "modkit");
-                if (!f || !f->nnsdk) return appError(op, "sdk_not_nnsdk");
-                const mk::Plan p = mk::plan_swap_sdk(e, kDest, g.tid, *f);
-                addLines(v, p);
-                next.plan = p;
-                next.swapFile = *f;
-                break;
-            }
-            case app::OpKind::SdkUnswap: {
-                const mk::Plan p = mk::plan_unswap_sdk(e, kDest, g.tid);
-                addLines(v, p);
-                next.plan = p;
-                break;
-            }
-        }
+        v = buildPlan(e, op, g, modPath, sdkPath, unpackZbic, debugBuild, po, next);
+        if (!v.ok) return v;
     } catch (const mk::Error& ex) {
         MK_LOG("bridge: plan op=%d %s: %s", static_cast<int>(op), ex.code().c_str(), ex.what());
         return errorView(op, ex.code(), errorText(ex));
     }
-    v.ok = true;
     next.have = true;
+    next.op = op;
+    next.modPath = modPath;
+    next.sdkPath = sdkPath;
+    next.unpackZbic = unpackZbic;
+    next.debugBuild = debugBuild;
+    next.opts = po;
+    if (!po.keepPlan) {
+        next.built = false;
+        next.lines = planLines(v);
+        next.plan = mk::Plan{};   // несжатые NSO — не держать до записи
+        next.swapAfter.reset();
+        next.swapFile.reset();
+    }
     {
         std::lock_guard<std::mutex> lock(g_mtx);
-        g_pending = std::move(next);
+        if (!po.append) g_pending.clear();
+        g_pending.push_back(std::move(next));
     }
     MK_LOG("bridge: plan op=%d tid=%s lines=%zu warnings=%zu", static_cast<int>(op), g.tid.c_str(), v.items.size(),
            v.warnings.size());
@@ -547,14 +754,40 @@ app::ApplyView applyPending(const GameCtx& g, const ProgressFn& progress, SdkPro
     Pending p;
     {
         std::lock_guard<std::mutex> lock(g_mtx);
-        if (!g_pending.have || g_pending.tid != g.titleId) {
+        auto it = std::find_if(g_pending.begin(), g_pending.end(),
+                               [&](const Pending& x) { return x.have && x.tid == g.titleId; });
+        if (it == g_pending.end()) {
             v.error = app::textOf("app/error/no_pending_plan");
             return v;
         }
-        p = std::move(g_pending);
-        g_pending = Pending{};  // план исполняется один раз
+        p = std::move(*it);
+        g_pending.erase(it);  // план исполняется один раз
     }
     mk::Env e = env();
+    if (!p.built) {
+        // План подпрограммы — заново по тем же входам; строки обязаны совпасть с показанными.
+        try {
+            Pending again;
+            const app::PlanView pv =
+                buildPlan(e, p.op, g, p.modPath, p.sdkPath, p.unpackZbic, p.debugBuild, p.opts, again);
+            if (!pv.ok) {
+                v.error = pv.error;
+                return v;
+            }
+            if (planLines(pv) != p.lines) {
+                MK_LOG("bridge: apply tid=%s: plan changed since it was shown", g.tid.c_str());
+                v.error = app::textOf("app/error/plan_changed");
+                return v;
+            }
+            p.plan = std::move(again.plan);
+            p.swapAfter = again.swapAfter;
+            p.swapFile = again.swapFile;
+        } catch (const mk::Error& ex) {
+            v.error = errorText(ex);
+            MK_LOG("bridge: apply rebuild %s: %s", ex.code().c_str(), ex.what());
+            return v;
+        }
+    }
     const size_t total = p.swapAfter ? 2 : 1;
     // Шаг прогресса — первая строка плана, которая что-то кладёт или удаляет (не строка о выборе места).
     auto step = [&](size_t i, const mk::Plan& pl) {
@@ -612,7 +845,8 @@ app::ApplyView applyPending(const GameCtx& g, const ProgressFn& progress, SdkPro
 }
 
 app::LogsView collectLogs(const GameCtx& g, const std::string& gameName, const std::string& passportText, bool write,
-                          const std::vector<std::pair<std::string, std::string>>& appTexts) {
+                          const std::vector<std::pair<std::string, std::string>>& appTexts,
+                          const std::vector<std::string>& programTids) {
     app::LogsView v;
     mk::Env e = env();
     try {
@@ -627,6 +861,7 @@ app::LogsView collectLogs(const GameCtx& g, const std::string& gameName, const s
         in.legacy_gfx = plat::diag::kGfxPath;
         in.passport_text = passportText;
         in.app_texts = appTexts;
+        in.program_tids = programTids;
         in.stamp = e.clock.stamp();
         const mk::logs::Bundle b = mk::logs::plan_logs_bundle(e, in, plat::fileMtime);
         for (auto& t : texts(b.lines)) v.items.push_back(std::move(t));
@@ -645,6 +880,45 @@ app::LogsView collectLogs(const GameCtx& g, const std::string& gameName, const s
         MK_LOG("bridge: logs %s: %s", ex.code().c_str(), ex.what());
     }
     return v;
+}
+
+bool exefsLaunchesPrograms() {
+    mk::Env e = env();
+    try {
+        return mk::exefs_launches_programs(e, exefsRoot());
+    } catch (const mk::Error& ex) {
+        MK_LOG("bridge: launches_programs %s: %s", ex.code().c_str(), ex.what());
+        return false;
+    }
+}
+
+std::vector<std::string> ourSubprograms(const GameCtx& g) {
+    mk::Env e = env();
+    try {
+        return mk::our_subprogram_tids(e, kDest, g.tid);
+    } catch (const mk::Error& ex) {
+        MK_LOG("bridge: subprograms %s: %s", ex.code().c_str(), ex.what());
+        return {};
+    }
+}
+
+ReceiptBrief receiptBrief(const std::string& tid) {
+    ReceiptBrief b;
+    mk::Env e = env();
+    try {
+        const std::string dir = mk::title_dir_of(kDest, tid);
+        b.dirExists = e.fs.is_dir(dir);
+        const mk::ReceiptRead r = mk::read_receipt(e, dir);
+        if (!r.sane()) return b;
+        const auto& d = r.data;
+        b.ours = d.contains("game_tid") && d["game_tid"].is_string() &&
+                 upper(d["game_tid"].get<std::string>()) == upper(tid);
+        b.module = d.contains("slot") && d["slot"].is_string() && !d["slot"].get<std::string>().empty();
+        b.swap = d.contains("sdk_swap") && d["sdk_swap"].is_object();
+    } catch (const mk::Error& ex) {
+        MK_LOG("bridge: receipt %s: %s", ex.code().c_str(), ex.what());
+    }
+    return b;
 }
 
 }  // namespace mk::bridge

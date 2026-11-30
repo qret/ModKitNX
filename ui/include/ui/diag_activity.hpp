@@ -20,7 +20,9 @@ namespace mk::ui {
 class DiagActivity : public brls::Activity {
 public:
     CONTENT_FROM_XML_RES("diag_activity.xml");
-    explicit DiagActivity(std::string gameTid);
+    // programTids — другие программы игры (игра запускает их сама): их отчёты лежат в папках их program id; выбор
+    // программы — над отчётом. Пусто — как раньше.
+    explicit DiagActivity(std::string gameTid, std::vector<std::string> programTids = {});
     ~DiagActivity() override;
     void onContentAvailable() override;
 
@@ -29,8 +31,11 @@ private:
     void addBack();
     void addPicker(brls::Box* parent, const char* titleKey, const std::vector<mk::logs::ReportFile>& files, int& sel);
 
+    void addProgramPicker(brls::Box* parent);
     BRLS_BIND(brls::Box, body, "body");
     std::string tid_;
+    std::string gameTid_;                 // сама игра (индекс 0)
+    std::vector<std::string> programs_;   // программы с отчётами (первая — сама игра); пусто — одна программа
     int selDiag_ = 0, selGfx_ = 0;   // 0 — последний по номеру
     brls::View* pickFocus_ = nullptr;   // строка выбранного отчёта — на неё фокус после перестройки
     AliveToken alive_ = makeAlive();
@@ -43,6 +48,7 @@ struct ReportsInfo {
     std::string lastWhen;     // время последнего отчёта «ГГГГ-ММ-ДД ЧЧ:ММ»; "" — не известно
     bool crash = false;       // отчёт Atmosphère о падении этой игры (по имени файла, как mk::logs)
 };
-ReportsInfo findReports(const std::string& tid);
+// otherTids — другие программы игры: их отчёты и падения тоже засчитываются.
+ReportsInfo findReports(const std::string& tid, const std::vector<std::string>& otherTids = {});
 
 }  // namespace mk::ui

@@ -42,6 +42,10 @@ struct InstallOptions {
     bool diag_gfx = false;        // в модуле разбор картинки (поле квитанции diag_gfx, как --diag-gfx эталона)
     std::string installed_by = "console";
     std::string pipeline_version = kPipelineVersion;
+    // Подпрограмма мультипрограммной игры (…C001, …C002): program id в ACI0 её main.npdm ОБЯЗАН совпасть с tid —
+    // иначе FAIL_PROGRAM_ID_MISMATCH (файлы одной программы не должны лечь в папку другой). false — как раньше:
+    // несовпадение только предупреждение warn/tid_mismatch (однопрограммная игра и индекс 0).
+    bool require_npdm_tid = false;
 };
 
 struct InstallPlan : Plan {
@@ -100,5 +104,14 @@ std::map<std::string, std::string> exefs_module_ids(Env& env, const std::string&
 Plan plan_uninstall(Env& env, const std::string& dest, const std::string& tid, bool also_files = true);
 
 std::string title_dir_of(const std::string& dest, const std::string& tid);   // <dest>/atmosphere/contents/<TID>
+
+// Игра сама запускает свои программы: импорт nn::oe/applet::ExecuteProgram в любом NSO корня exefs, кроме sdk
+// (main, subsdkN…; файлы, которые не NSO, пропускаются). Читает и разжимает модули целиком.
+bool exefs_launches_programs(Env& env, const std::string& exefs);
+
+// Папки подпрограмм игры app_tid с НАШЕЙ квитанцией: atmosphere/contents/<база+1…база+0xFF>, в которых
+// nxredirect.json читается и его game_tid равен имени папки. Без квитанции или с чужой — не берётся (Р-09). По
+// возрастанию; один проход по atmosphere/contents (нет папки — пусто).
+std::vector<std::string> our_subprogram_tids(Env& env, const std::string& dest, const std::string& app_tid);
 
 }  // namespace mk

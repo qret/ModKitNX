@@ -34,7 +34,12 @@ void GameCell::fill(const GameRow& r) {
     } else {
         icon->setImageFromRes("img/cover_blank.png");  // из TorrentShopNX, см. resources/CREDITS.md
     }
-    badgeOurs->setVisibility(r.ourInstalled ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
+    badgeOurs->setVisibility((r.ourInstalled || r.partialInstall) ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
+    // Игра из нескольких программ, наше стоит не во всех нужных — «Установлено частично» (жёлтая); ячейки
+    // переиспользуются — текст и цвет ставятся всегда.
+    if (auto* l = dynamic_cast<brls::Label*>(badgeOurs->getView("tr/games/badge_ours")))
+        l->setText(tr(r.partialInstall ? "programs/badge_partial" : "games/badge_ours"));
+    badgeOurs->setBackgroundColor(r.partialInstall ? colWarn() : nvgRGB(0x4C, 0xAF, 0x50));
     badgeMods->setVisibility(r.modsAvailable ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
 
     switch (r.sdkNeed) {
@@ -233,9 +238,10 @@ void GamesActivity::updateRow(const GameRow& row, bool focus) {
     for (auto& r : rows_) {
         if (r.id != row.id) continue;
         const std::string sdk = row.gameSdk.empty() ? r.gameSdk : row.gameSdk;
-        changed = r.ourInstalled != row.ourInstalled || r.sdkNeed != row.sdkNeed ||
+        changed = r.ourInstalled != row.ourInstalled || r.partialInstall != row.partialInstall || r.sdkNeed != row.sdkNeed ||
                   r.modsAvailable != row.modsAvailable || r.gameSdk != sdk;
         r.ourInstalled = row.ourInstalled;
+        r.partialInstall = row.partialInstall;
         r.sdkNeed = row.sdkNeed;
         r.modsAvailable = row.modsAvailable;
         r.gameSdk = sdk;

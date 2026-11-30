@@ -19,6 +19,7 @@ namespace {
 std::string contentKey(const ProgramNca& nca) { return contentKeyOf(nca); }
 
 // Открыть exefs игры (как source/app_model.cpp loadDetails): program NCA → заголовок (program id) → Code FS.
+// NCA другой программы мультипрограммной игры findProgramNca сюда не отдаёт.
 bool openGame(uint64_t appId, const ProgramNca& nca, ExefsMount& mount) {
     uint64_t programId = appId;
     NcaHeaderInfo hdr;

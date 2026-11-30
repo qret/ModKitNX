@@ -86,10 +86,18 @@ struct GameEntry {
     std::string name, version, game_sdk;
     bool icon = false;     // иконка лежит в icons/<TID>.jpg
     std::optional<SwapInfo> swap;
+    // Игра из нескольких программ (записывает страница игры): id_offset записей Program и «запускает свои программы».
+    // Пишутся только при программах больше одной — у однопрограммной запись как раньше. Новый признак содержимого
+    // (обновление) — сбрасываются.
+    std::vector<uint8_t> program_offsets;
+    std::optional<bool> launches_programs;
 };
 struct GamesCache {
     std::map<std::string, GameEntry> games;   // TID (16 hex) -> запись
 };
+// Новый признак содержимого записи (обновление, откат, переустановка игры): набор программ мог смениться —
+// program_offsets и launches_programs сбрасываются (их заново узнает страница игры). Тот же ключ — запись как была.
+void set_entry_key(GameEntry& e, const std::string& key);
 GamesCache parse_games(const Bytes& data, const std::string& app);
 Bytes dump_games(const GamesCache& c, const std::string& app);
 
@@ -105,6 +113,15 @@ bool game_from_json(const nlohmann::json& j, ForecastGame& out);   // false — 
 nlohmann::json sdk_to_json(const ForecastSdk& s);
 bool sdk_from_json(const nlohmann::json& j, ForecastSdk& out);
 
+// Другая программа игры, по которой построен прогноз (игра запускает свои программы).
+struct ProgramCheck {
+    std::string tid;                                   // program id (16 hex)
+    int index = 0;                                     // id_offset
+    bool opened = false;                               // exefs открылась и прочитана; false — «не проверено»
+    std::vector<std::string> zbic_files;               // её файлы со сжатием ZBIC
+    nlohmann::json exefs = nlohmann::json::object();   // «чем открыта exefs» (платформа)
+};
+
 struct GameCheck {
     std::string key, fw, ams;                          // признак содержимого, прошивка, Atmosphère
     nlohmann::json exefs = nlohmann::json::object();   // «чем открыта exefs» (платформа; для подробностей)
@@ -114,6 +131,12 @@ struct GameCheck {
     ForecastGame game;                                 // compact_game
     std::optional<ForecastSdk> own_side;               // своя sdk игры (restrict_sdk); нет — не nnSdk/не прочитана
     std::map<std::string, ForecastSdk> by_sdk;         // sha256 sdk -> сторона (restrict_sdk)
+    // Игра из нескольких программ: запускает ли свои программы (импорт ExecuteProgram в main/subsdkN). Пишется только
+    // у таких игр (у однопрограммной поля нет — файл как раньше); nullopt — не записано.
+    std::optional<bool> launches_programs;
+    // Прогноз (game) — по объединению всех программ, которые игра запускает; здесь — что с каждой из них (кроме
+    // индекса 0). Пишется только у такой игры; nullopt — прогноз только по индексу 0.
+    std::optional<std::vector<ProgramCheck>> programs;
 };
 // nullopt — промах: нет данных, чужая схема/app, другой ключ, прошивка или Atmosphère.
 std::optional<GameCheck> parse_game_check(const Bytes& data, const std::string& app, const std::string& key,
@@ -125,7 +148,8 @@ Bytes dump_game_check(const GameCheck& c, const std::string& app);
 Bytes read_cache_file(Env& env, const std::string& path);
 // Записать (папки создаются; свой файл — перезапись write_file_replace).
 void write_cache_file(Env& env, const std::string& path, const Bytes& data);
-// Убрать файлы кэша в cache_dir: icons/<TID>.jpg и game/<TID>.json, чей TID не из keep (keep == nullptr — все), и
+// Убрать файлы кэша в cache_dir: icons/<TID>.jpg и game/<TID>.json, чей TID не из keep (keep == nullptr — все;
+// файл подпрограммы игры из keep — TID с базой приложения из keep — остаётся), и
 // при top_files — games.json, sdk-files.json, sdk-scan.json. Трогает только эти имена (16 hex + расширение);
 // ничего другого в папке не удаляет. Возвращает число убранных; отказ одного файла — пропуск.
 size_t remove_cache_files(Env& env, const std::string& cache_dir, const std::set<std::string>* keep, bool top_files);

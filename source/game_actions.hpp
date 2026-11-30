@@ -27,6 +27,11 @@
 //     Модуль или подмена уже стоят — кнопки как обычно (удалить, переустановить с причиной).
 //   - «Отчёт отладки» — только если у игры есть отчёт; «Собрать логи для отправки» — если есть отчёт модуля или
 //     отчёт Atmosphère о падении этой игры.
+//   - Игра из нескольких программ (30.11.2026): подмена стоит не во всех нужных программах — «Переустановить» с
+//     причиной «установлено частично» (после устаревшей установки); в самой игре нашего нет, а в папке другой её
+//     программы есть — «Удалить установленное» (снимет и папки программ). Без таких программ — всё как раньше.
+//   - Код части программ не прочитан (programsNotChecked) — модулю «есть работа»: ни «только подмены sdk», ни «ничего
+//     не нужно» (ZBIC и импорты непрочитанной программы не известны).
 #pragma once
 
 namespace mk::app {
@@ -49,9 +54,12 @@ struct GameActionsInput {
     bool zbicUnpack = false;        // установка снимет ZBIC
     bool diagReport = false;        // у игры есть отчёт отладки
     bool crashReport = false;       // есть отчёт Atmosphère о падении этой игры
+    bool partialInstall = false;    // игра из нескольких программ: подмена стоит не во всех нужных программах
+    bool othersInstalled = false;   // наша квитанция есть в папке другой программы этой игры
+    bool programsNotChecked = false;  // код части программ игры не прочитан: их ZBIC и импорты не известны
 };
 
-enum class Reinstall { None, Stale, ToDebug, ToPlain, OtherMod, OtherSdk };
+enum class Reinstall { None, Stale, ToDebug, ToPlain, OtherMod, OtherSdk, Partial };
 
 struct GameActions {
     bool install = false;           // «Установить»
@@ -84,9 +92,15 @@ inline bool gameNeedsNothing(const GameActionsInput& s) {
     return s.swapNotNeeded && !s.swapPresent && !s.zbicUnpack && !s.moduleHasWork && !s.sdkGaps;
 }
 
-inline GameActions decideGameActions(const GameActionsInput& s) {
+inline GameActions decideGameActions(const GameActionsInput& in) {
+    // Код части программ не прочитан — их ZBIC и импорты не известны: считаем, что модулю есть работа (как «не
+    // посчитано» у одной программы). Тогда нет ни «только подмены sdk», ни «Игре ничего не нужно» — «Установить»
+    // строит план по живым файлам каждой программы и снимет ZBIC там, где он есть. Лишний модуль безвреден, не
+    // снятый ZBIC — игра не запустится на старой Atmosphère.
+    GameActionsInput s = in;
+    if (s.programsNotChecked) s.moduleHasWork = true;
     GameActions a;
-    if (!s.moduleInstalled && gameNeedsNothing(s)) {
+    if (!s.moduleInstalled && !s.othersInstalled && gameNeedsNothing(s)) {
         a.nothingNeeded = !s.modChosen;
         a.installModOnly = s.modChosen;
         a.install = s.modChosen;
@@ -105,9 +119,14 @@ inline GameActions decideGameActions(const GameActionsInput& s) {
             a.uninstall = true;           // стоит только наша подмена — её снимает «Удалить установленное»
             a.uninstallSwapOnly = true;
         }
+        if (s.othersInstalled) {
+            a.uninstall = true;           // наше стоит в папке другой программы игры — снимает полное удаление
+            a.uninstallSwapOnly = false;
+        }
     } else {
         a.uninstall = true;
         if (s.receiptStale) a.reinstall = Reinstall::Stale;
+        else if (s.partialInstall) a.reinstall = Reinstall::Partial;
         else if (s.debugChosen && !s.debugInstalled) a.reinstall = Reinstall::ToDebug;
         else if (!s.debugChosen && s.debugInstalled) a.reinstall = Reinstall::ToPlain;
         else if (s.modDiffers) a.reinstall = Reinstall::OtherMod;

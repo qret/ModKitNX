@@ -647,17 +647,13 @@ namespace {
 #ifdef NXR_DIAG
     /*
      * ============================ ДИАГНОСТИКА ============================
-     * Включается ТОЛЬКО сборкой с -DNXR_DIAG. В обычной сборке всего этого блока
-     * в модуле нет (и check_nso.py следит, чтобы сборки не перепутали).
-     *
-     * Задача: за один запуск игры ответить, почему подмена не работает.
-     * Отчёт: `sd:/switch/ModKitNX/logs/<TitleID>/diag-NNNN.txt`,
-     * новый на каждый запуск, последние 5 на игру (nxr_logs.hpp). Прежние сборки писали
-     * один `sd:/nxredirect-diag.txt` в корне, перезаписывался любой игрой.
-     *
-     * Если писать отчёт некуда (SD не смонтировалась, символы не нашлись), сказать
-     * об этом иначе нельзя — поэтому модуль намеренно падает по УЗНАВАЕМОМУ адресу,
-     * и код виден в crash report Atmosphère (поле Address). Коды — в enum Crash.
+     * Включается ТОЛЬКО сборкой с -DNXR_DIAG. В обычной сборке всего этого блока в модуле нет (и check_nso.py
+     * следит, чтобы сборки не перепутали). Строки здесь не добавлять и не убирать без компенсации: номера строк
+     * обычного кода ниже входят в его build-id (nxr_diag_exec.inc, шапка). Задача: за один запуск игры ответить,
+     * почему подмена не работает. Отчёт: `sd:/switch/ModKitNX/logs/<TitleID>/diag-NNNN.txt`, новый на каждый
+     * запуск, последние 5 на игру (nxr_logs.hpp); прежние сборки писали один `sd:/nxredirect-diag.txt` в корне.
+     * Если писать отчёт некуда (SD не смонтировалась, символы не нашлись), модуль намеренно падает по
+     * УЗНАВАЕМОМУ адресу — код виден в crash report Atmosphère (поле Address). Коды — в enum Crash.
      */
     namespace diag {
 
@@ -672,21 +668,14 @@ namespace {
         /* Строка времени ещё не записана: дописать, когда игра запустит nn::time. */
         std::atomic<bool>       g_TimePending { false };
 
-        /*
-         * Сколько путей OpenFile записать ПОДРОБНО (прежний формат строк «#N …»).
-         * Раньше на этом файл закрывался — и всё, что было после меню, отчёт не
-         * видел (The Long Dark). Теперь дальше идёт «живая часть»: последние
-         * события из кольца и сторож, переписываются каждые ~2 с (diag::Watch).
-         */
+        /* Сколько путей OpenFile записать ПОДРОБНО (прежний формат строк «#N …»). Раньше на этом файл закрывался
+           (The Long Dark); теперь дальше — «живая часть»: кольцо и сторож, каждые ~2 с (diag::Watch). */
         constexpr int MaxLoggedPaths = 60;
         /* Сколько монтирований romfs записать подробно (они редки). */
         constexpr int MaxLoggedMounts = 24;
 
-        /*
-         * Манглинг функций записи в nnSdk. Проверено разбором .dynsym модуля `sdk`
-         * (у Trails the 2nd: CreateFile @0xb7bc0, DeleteFile @0xb7bd0,
-         * WriteFile @0xb7280, FlushFile @0xb73b0, CloseFile @0xb6ed0 — все DEF).
-         */
+        /* Манглинг функций записи в nnSdk. Проверено разбором .dynsym модуля `sdk` (у Trails the 2nd: CreateFile
+           @0xb7bc0, DeleteFile @0xb7bd0, WriteFile @0xb7280, FlushFile @0xb73b0, CloseFile @0xb6ed0 — все DEF). */
         constexpr char SymCreateFile[] = "_ZN2nn2fs10CreateFileEPKcl";
         constexpr char SymDeleteFile[] = "_ZN2nn2fs10DeleteFileEPKc";
         constexpr char SymWriteFile[]  = "_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE";
@@ -725,12 +714,8 @@ namespace {
             Crash_NoTitleId    = 0xDEAD0005,  /* svcGetInfo(ProgramId) отказал: пути мода нет */
         };
 
-        /*
-         * Намеренная авария по заданному адресу. Адрес попадает в crash report
-         * Atmosphère (поле Address), по нему и опознаётся причина.
-         * Обращение volatile — компилятор его не выбросит; цикл на случай, если
-         * запись каким-то чудом не вызовет исключение.
-         */
+        /* Намеренная авария по заданному адресу: он попадает в crash report Atmosphère (поле Address), по нему и
+           опознаётся причина. Обращение volatile — не выбросится; цикл — если запись чудом не вызовет исключение. */
         void Die(u32 code) {
             volatile u8* p = reinterpret_cast<volatile u8*>(static_cast<uintptr_t>(code));
             while (true) {
@@ -799,22 +784,17 @@ namespace {
         std::atomic<int>   g_MountCount { 0 };
 
         /*
-         * ПИСАТЕЛЬ В ФАЙЛ — ВСЕГДА ОДИН. Раньше строки писали хуки из потоков
-         * игры под спин-замком (std::atomic_flag и пустой цикл), а держатель замка
-         * делал под ним IPC WriteFile. Планировщик Horizon строго приоритетный:
-         * поток повыше, крутящийся на том же ядре, не дал бы держателю доделать
-         * запись — вечная инверсия приоритетов (гипотеза Г2 разбора The Long Dark).
-         * Теперь хуки в файл не пишут вовсе — только в кольцо и первый журнал
-         * (nxr_watch.hpp, без замков). Файл пишут по очереди и без пересечения:
-         * сначала шапка (Begin, из потока, открывшего затвор ФС), потом — только
-         * поток отчёта diag::Watch, который создаётся ПОСЛЕ шапки. Замок не нужен:
-         * делить файл не с кем, ждать некого.
+         * ПИСАТЕЛЬ В ФАЙЛ — ВСЕГДА ОДИН. Раньше строки писали хуки из потоков игры под спин-замком (std::atomic_flag
+         * и пустой цикл), а держатель замка делал под ним IPC WriteFile. Планировщик Horizon строго приоритетный:
+         * поток повыше, крутящийся на том же ядре, не дал бы держателю доделать запись — вечная инверсия приоритетов
+         * (гипотеза Г2 разбора The Long Dark). Теперь хуки в файл не пишут вовсе — только в кольцо и первый журнал
+         * (nxr_watch.hpp, без замков). Файл пишут по очереди и без пересечения: сначала шапка (Begin, из потока,
+         * открывшего затвор ФС), потом — только поток отчёта diag::Watch, созданный ПОСЛЕ шапки. Замок не нужен.
          */
 
         /*
-         * События хуков. Кольцо — последние 128 (что было перед зависанием);
-         * первый журнал — первые 60 открытий и 24 монтирования подробно, как
-         * раньше. Ранние обращения (до затвора ФС) — тоже в кольцо: прежний
+         * События хуков. Кольцо — последние 128 (что было перед зависанием); первый журнал — первые 60 открытий
+         * и 24 монтирования подробно, как раньше. Ранние обращения (до затвора ФС) — тоже в кольцо: прежний
          * буфер nxr::EarlyLog писался под тем же спин-замком.
          */
         constexpr std::size_t RingSize = 128;
@@ -918,12 +898,10 @@ namespace {
         }
 
         /*
-         * Список модулей берём СВОИМ обходом (nxr::ForEachModule), а не через
-         * exl::util::GetModuleInfo: сканер exlaunch пропускает nnSdk (у него больше
-         * трёх областей памяти из-за relro), а при неожиданной раскладке ещё и
-         * роняет процесс через R_ABORT_UNLESS. К тому же в процесс игры может быть
-         * внедрён saltysd_core (SaltyNX), то есть модулей заведомо больше, чем ждёт
-         * шаблон. Свой обход просто перечисляет всё, что видит.
+         * Список модулей берём СВОИМ обходом (nxr::ForEachModule), а не через exl::util::GetModuleInfo: сканер
+         * exlaunch пропускает nnSdk (у него больше трёх областей памяти из-за relro), а при неожиданной раскладке
+         * ещё и роняет процесс через R_ABORT_UNLESS. К тому же в процесс игры может быть внедрён saltysd_core
+         * (SaltyNX), то есть модулей заведомо больше, чем ждёт шаблон. Свой обход перечисляет всё, что видит.
          */
         void ListModules(Line& line) {
             u32 n = 0;
@@ -1102,12 +1080,9 @@ namespace {
 
             LineResult("MountSdCard(\"" NXR_SD_MOUNT "\") = ", mountResult);
 
-            /*
-             * Проба: существует ли САМА ПАПКА мода. Конкретного файла мы не знаем
-             * (мод универсальный), поэтому проверяем путь мода как файл: ошибка
-             * «путь не найден» и «это каталог» различаются кодом, и по нему видно,
-             * лежит ли папка на карте вообще.
-             */
+            /* Проба: существует ли САМА ПАПКА мода. Конкретного файла мы не знаем (мод универсальный), поэтому
+               проверяем путь мода как файл: ошибка «путь не найден» и «это каталог» различаются кодом, и по нему
+               видно, лежит ли папка на карте вообще. */
             if (g_SdPrefixLen != 0 && g_OpenFile != nullptr) {
                 nn::fs::FileHandle probe {};
                 const Result probeResult = g_OpenFile(&probe, g_SdPrefix, nn::fs::OpenMode_Read);
@@ -1178,12 +1153,10 @@ namespace {
         }
 
         /*
-         * Запись одного обращения к OpenFile — из ХУКА, в потоке игры.
-         * sdPath != nullptr означает, что путь имел префикс "имя:/" и мы пробовали
-         * открыть вариант с SD; result — что вернула эта попытка.
-         * Ни svc, ни IPC, ни замков: событие ложится в кольцо (последние 128), а
-         * первые 60 — ещё и в первый журнал; в файл их переносит поток отчёта.
-         * Урок 1.0.7 (К28): внутри перехвата ядро может отказать в svc.
+         * Запись одного обращения к OpenFile — из ХУКА, в потоке игры. sdPath != nullptr: путь имел префикс
+         * "имя:/" и мы пробовали открыть вариант с SD; result — что вернула эта попытка. Ни svc, ни IPC, ни
+         * замков: событие ложится в кольцо (последние 128), а первые 60 — ещё и в первый журнал; в файл их
+         * переносит поток отчёта. Урок 1.0.7 (К28): внутри перехвата ядро может отказать в svc.
          */
         void LogOpen(const char* path, const char* sdPath, Result result,
                      int mode, nxr::SkipReason reason) {
@@ -1233,31 +1206,20 @@ namespace {
 
         /*
          * ===================== ПОТОК ОТЧЁТА И СТОРОЖ =====================
-         * Свой поток модуля (nn::os::CreateThread игры), заводится в Run после
-         * шапки — то есть после открытия затвора ФС (nxr_fsgate.hpp). Раз в
-         * ~2 с он:
-         *   1. переносит в файл готовые строки первого журнала (первые 60 открытий
-         *      и 24 монтирования — прежний подробный формат) и строку времени;
-         *   2. выбирает PC/LR/fp ГЛАВНОГО потока игры: пауза
-         *      (svcSetThreadActivity 0x32) -> svcGetThreadContext3 (0x33) -> снова
-         *      в работу; пока поток стоит на паузе — только чтение его стека
-         *      (цепочка кадров по fp, в пределах области стека). Остальные потоки —
-         *      так же, но только при подозрении на зависание: раз на эпизод и не
-         *      чаще раза в 30 с (nxr::watch::FullSnap); в норме их не трогаем;
-         *   3. переписывает «живую часть» в конце файла целиком: по месту
-         *      (WriteFile) и обрезка до новой длины (SetFileSize), без удаления и
-         *      переименования файла.
-         * svc этого потока — 0x06, 0x0B, 0x25, 0x32, 0x33: все в правах игры из
-         * коробки (main.npdm The Long Dark, Trails, SiN, TotK, Well Dweller — по
-         * npdm_syscalls.py), новых прав модуль не просит. Звать их можно только
-         * здесь, в своём потоке, — не в хуках (урок 1.0.7, К28).
-         * Отказ любой ступени игру не роняет: строка «сторож выключен: …».
+         * Свой поток модуля (nn::os::CreateThread игры), заводится в Run после шапки (после затвора ФС). Раз в ~2 с:
+         *   1. первый журнал (60 открытий, 24 монтирования — прежний формат) и строка времени -> в файл;
+         *   2. выборка ГЛАВНОГО потока: пауза (svcSetThreadActivity 0x32) -> svcGetThreadContext3 (0x33) и цепочка
+         *      кадров по fp в пределах стека -> снова в работу; svc ожидания и память у ключа — уже после паузы.
+         *      Остальные — только при подозрении: раз на эпизод и не чаще раза в 10 с (nxr::watch::FullSnap);
+         *   3. «живая часть» в конце файла целиком: по месту (WriteFile) + SetFileSize, без удаления и переименования.
+         * svc потока — 0x06, 0x0B, 0x25, 0x32, 0x33; права проверяются по main.npdm (StartWatch), новых не просим.
+         * Только здесь, не в хуках (урок 1.0.7, К28). Отказ любой ступени игру не роняет: «сторож выключен: …».
          */
         constexpr int    MaxThreads     = 64;
         constexpr int    MaxFrames      = 12;
         constexpr int    ThreadTypeScan = 0x1C0;   /* поле дескриптора ищется в первых 0x1C0 байт */
         constexpr s64    PeriodNs       = 2'000'000'000;
-        constexpr size_t LiveSize       = 0x10000; /* живая часть — до 64 КБ */
+        constexpr size_t LiveSize       = 0x18000; /* живая часть — до 96 КБ (строки ожиданий) */
         constexpr int    RingShown      = 96;      /* событий кольца в живой части */
         /* Приоритет nn::os (0 — высший, 31 — низший, 16 — обычный игры): выше
            обычного, чтобы поток не голодал за крутящимся в цикле потоком игры; он
@@ -1285,8 +1247,11 @@ namespace {
             char name[32];
             bool alive;
             bool sampled;
+            nxr::watch::WaitInfo wait;   /* svc ожидания, x0–x3 и x19–x28, 16 байт у ключа */
         };
         ThreadInfo        g_Info[MaxThreads];
+        nxr::watch::WaitGroups<MaxThreads> g_Waits {};   /* «ждут один объект» */
+        nxr::watch::RegDumps<8>            g_Dumps {};   /* регистры и память: главный и его группа */
         bool              g_Alive[MaxThreads];
         nxr::watch::Track g_Tracks[MaxThreads];
 
@@ -1310,6 +1275,11 @@ namespace {
         bool        g_FirstTail   = false;
         size_t      g_LivePrevLen = 0;
 
+        /*
+         * Перехват nn::oe::ExecuteProgram и право писать в файл (g_FileTok) — отдельным файлом: так номера строк
+         * обычного кода ниже не сдвигаются (build-id обычных вариантов прежний). Подробно — в шапке файла.
+         */
+#include "nxr_diag_exec.inc"
         /* Область памяти, где лежит [addr, addr+len): читаема и целиком внутри. */
         bool Readable(u64 addr, u64 len, u64* regionEnd = nullptr) {
             MemoryInfo info {};
@@ -1330,7 +1300,25 @@ namespace {
             return true;
         }
 
-        /* Модули: база, конец кода (первая область модуля — r-x), имя из rodata. */
+        /* Память данных/кучи для дампа по регистрам: права R и W, не Io, [addr, addr+len) целиком внутри. */
+        bool ReadableData(u64 addr, u64 len) {
+            MemoryInfo info {};
+            u32 pageInfo = 0;
+            return R_SUCCEEDED(svcQueryMemory(&info, &pageInfo, addr)) && (info.perm & Perm_Rw) == Perm_Rw &&
+                   (info.type & 0xFF) != MemType_Io && (info.type & 0xFF) != MemType_Unmapped &&
+                   addr >= info.addr && addr + len >= addr && addr + len <= info.addr + info.size;
+        }
+
+        /* GNU build-id модуля: хвост rodata (RodataTail сверяет области через
+           svcQueryMemory), запись note любой длины — FindNoteBuildId. 0 — не найден. */
+        size_t ModuleBuildId(u64 base, unsigned char* out, size_t cap) {
+            const unsigned char* tail = nullptr;
+            u64 n = 0;
+            return base != 0 && nxr::autofix::RodataTail(g_MemQuery, base, &tail, &n)
+                       ? nxr::watch::FindNoteBuildId(tail, n, out, cap) : 0;
+        }
+
+        /* Модули: база, конец кода (первая область модуля — r-x), имя из rodata, BuildId. */
         void RefreshModules() {
             g_Mods.Clear();
             nxr::ForEachModule(g_MemQuery, [&](u64 base, const nxr::Dyn*) {
@@ -1346,7 +1334,8 @@ namespace {
                     name = "nxredirect";
                     len  = 10;
                 }
-                g_Mods.Add(base, end, name, len);
+                unsigned char bid[nxr::watch::BuildIdShown];
+                g_Mods.Add(base, end, name, len, bid, ModuleBuildId(base, bid, sizeof(bid)));
                 return false;
             });
         }
@@ -1465,7 +1454,7 @@ namespace {
                 ++t.pauseFails;
                 return;
             }
-            nxr::watch::Sample(g_Tracks[i], ctx.pc.x, ctx.lr, now);
+            nxr::watch::Sample(g_Tracks[i], ctx.pc.x, ctx.lr, nxr::watch::FrameSig(frames, nf), now);
             t.track = g_Tracks[i];
             t.sp = ctx.sp;
             t.frames = nf;
@@ -1473,6 +1462,8 @@ namespace {
                 t.frame[k] = frames[k];
             }
             t.sampled = true;
+            /* Объект ожидания — уже после снятия паузы; код и память — через Readable. */
+            nxr::watch::FillWaitRegs(t.wait, ctx.cpu_gprs, ctx.pc.x, [](u64 a, u64 len) { return Readable(a, len); });
         }
 
         /* Первый журнал -> файл (готовый префикс), строка времени. */
@@ -1537,9 +1528,9 @@ namespace {
             nxr::watch::AddAddr(o, g_Mods, t.track.lr);
             o.Add("  SP=");
             nxr::watch::AddHex(o, t.sp);
-            o.Add("  стоит ");
-            nxr::watch::AddSeconds(o, nxr::watch::StillTicks(t.track));
-            o.Add(" с\r\n");
+            o.Add("  ");
+            nxr::watch::AddStill(o, t.track);   /* «первая выборка» / «сдвинулся» / «стоит N с» */
+            o.Add("\r\n");
             if (withFrames && t.frames > 0) {
                 o.Add("      кадры (адреса возврата по fp): ");
                 for (int k = 0; k < t.frames; ++k) {
@@ -1550,6 +1541,7 @@ namespace {
                 }
                 o.Add("\r\n");
             }
+            nxr::watch::AddWaitLines(o, t.wait, g_Waits.GroupOf(i));
         }
 
         /* Живая часть целиком в g_Live. */
@@ -1608,7 +1600,7 @@ namespace {
                 const nxr::watch::Track& m = g_Info[0].track;
                 o.Add("!!! ПОДОЗРЕНИЕ НА ЗАВИСАНИЕ: главный поток не продвигается ");
                 nxr::watch::AddSeconds(o, nxr::watch::StillTicks(m));
-                o.Add(" с (PC и LR те же с +");
+                o.Add(" с (PC, LR и верхние кадры те же с +");
                 nxr::watch::AddSeconds(o, g_Hang.since >= g_StartTick ? g_Hang.since - g_StartTick : 0);
                 o.Add(" с от начала отчёта)\r\n!!! открытий файлов за это время: ");
                 o.Dec(opens - g_Hang.opensAt);
@@ -1618,7 +1610,7 @@ namespace {
                     for (size_t i = 0; known && i < nThreads && i < static_cast<size_t>(MaxThreads); ++i) {
                         known = !g_Alive[i] || g_Tracks[i].samples >= 2;
                     }
-                    o.Add(!known ? "пока неизвестно (нужен второй снимок через 30 с)"
+                    o.Add(!known ? "пока неизвестно (нужен второй снимок через 10 с)"
                                  : nxr::watch::AllStuck(g_Tracks, g_Alive, nThreads) ? "да" : "нет");
                 }
                 o.Add("; где стоит главный: PC=");
@@ -1627,7 +1619,7 @@ namespace {
                 nxr::watch::AddAddr(o, g_Mods, m.lr);
                 o.Add("\r\n");
             } else if (st == nxr::watch::State::Running) {
-                o.Add("сторож: главный поток идёт (PC/LR сменились ");
+                o.Add("сторож: главный поток идёт (PC, LR или кадры сменились ");
                 nxr::watch::AddSeconds(o, nxr::watch::StillTicks(g_Info[0].track));
                 o.Add(" с назад; подозрение — от 10 с без изменений)\r\n");
             } else {
@@ -1646,7 +1638,12 @@ namespace {
                 o.Add("\r\n");
             }
 
-            o.Add("--- модули (база .. конец кода; адреса ниже — «модуль+смещение», как в отчёте Atmosphère) ---\r\n");
+            if (g_ExecCount.load(std::memory_order_acquire) != 0) {   /* запуск своей программы (nxr_diag_exec.inc) */
+                o.Add("!!! ");
+                nxr::watch::FormatExec(o, g_ExecIndex, g_ExecSize, g_ExecTick >= g_StartTick ? g_ExecTick - g_StartTick : 0);
+                o.Add("\r\n");
+            }
+            o.Add("--- модули (база .. конец кода, BuildId; адреса ниже — «модуль+смещение», как у Atmosphère) ---\r\n");
             for (int k = 0; k < g_Mods.n; ++k) {
                 o.Add("  ");
                 o.Add(g_Mods.m[k].name);
@@ -1654,9 +1651,20 @@ namespace {
                 nxr::watch::AddHex(o, g_Mods.m[k].base);
                 o.Add(" .. ");
                 nxr::watch::AddHex(o, g_Mods.m[k].end);
+                o.Add("  BuildId ");
+                nxr::watch::AddBuildId(o, g_Mods.m[k]);
                 o.Add("\r\n");
             }
 
+            /* Группы ожидания: главный (последняя выборка) и, если был снимок, все. */
+            for (size_t i = 0; i < nThreads && i < static_cast<size_t>(MaxThreads); ++i) {
+                g_Waits.Set(static_cast<int>(i), g_Info[i].alive && g_Info[i].sampled && (i == 0 || g_Full.taken != 0),
+                            g_Info[i].wait, g_Info[i].track.lr);
+            }
+            g_Waits.Finish(static_cast<int>(nThreads));
+            if (g_Full.taken != 0 && g_Full.last == now) {   /* только цикл снимка при подозрении */
+                g_Dumps.Take(g_Waits, [](int i) { return g_Waits.use[i] ? &g_Info[i].wait : nullptr; }, ReadableData, now);
+            }
             if (g_WatchOff == nullptr) {
                 o.Add("--- главный поток (на паузу каждые ~2 с ставится только он; PC и LR — где он "
                       "сейчас; «стоит» — сколько они не менялись) ---\r\n");
@@ -1698,6 +1706,8 @@ namespace {
                             AddThreadLine(o, static_cast<int>(i), true);
                         }
                     }
+                    g_Waits.Print(o, g_Mods);
+                    g_Dumps.Print(o, g_Mods, g_StartTick);
                 }
             }
 
@@ -1742,6 +1752,9 @@ namespace {
         }
 
         void Cycle() {
+            if (!TakeFile()) {   /* файл сейчас пишет хук ExecuteProgram (или ещё Run) — цикл пропускаем */
+                return;
+            }
             if (g_WatchOff == nullptr) {
                 ResumeStuck();
             }
@@ -1760,7 +1773,7 @@ namespace {
                 st = g_Hang.Update(g_Alive[0], g_Info[0].track,
                                    static_cast<u64>(g_Count.load(std::memory_order_relaxed)));
                 /* Все остальные — только при подозрении, раз на эпизод и не чаще
-                   раза в 30 с, пока он длится (nxr::watch::FullSnap). */
+                   раза в 10 с, пока он длится (nxr::watch::FullSnap). */
                 if (g_Full.Want(st, g_Hang, now)) {
                     for (size_t i = 1; i < nThreads && i < static_cast<size_t>(MaxThreads); ++i) {
                         SampleThread(static_cast<int>(i), now);
@@ -1788,6 +1801,7 @@ namespace {
             if (g_FlushFile != nullptr) {
                 g_FlushFile(g_Handle);
             }
+            GiveFile();
         }
 
         void WatchMain(void*) {
@@ -1861,28 +1875,19 @@ namespace {
         }
 
         /*
-         * Вся диагностическая часть. Вызывается не из хука nnMain, а
-         * один раз из OpenFsGate — когда затвор ФС открыт (SetAllocator игры или её
-         * первый перехваченный OpenFile) и SD уже смонтирована вызывающим. Каждая
-         * невозможность продолжить — авария со своим кодом.
-         *
-         * Поэтому «нет ни отчёта, ни аварии» значит: затвор не открылся. Хук nnMain
-         * при этом мог отработать — например, игра не позвала ни SetAllocator, ни
-         * перехваченный OpenFile (в том числе когда OpenFile не найден и хук на нём
-         * не встал). Аварии из Run (0xD1…, 0xDEAD0002…0xDEAD0004) возможны только
-         * после открытия затвора.
+         * Вся диагностическая часть. Вызывается не из хука nnMain, а один раз из OpenFsGate — когда затвор ФС открыт
+         * (SetAllocator игры или её первый перехваченный OpenFile) и SD уже смонтирована вызывающим. Каждая
+         * невозможность продолжить — авария со своим кодом. Поэтому «нет ни отчёта, ни аварии» значит: затвор не
+         * открылся (хук nnMain при этом мог отработать — игра не позвала ни SetAllocator, ни перехваченный OpenFile,
+         * в том числе когда хук на OpenFile не встал). Аварии из Run (0xD1…, 0xDEAD0002…0xDEAD0004) — только после затвора.
          */
         void Run(uintptr_t nnMainAddr, uintptr_t openFile, uintptr_t mountSd,
                  Result mountResult) {
             if (openFile == 0 || mountSd == 0) {
                 /*
-                 * Отчёт писать нечем (нет даже OpenFile), поэтому положение дел
-                 * кодируем в адрес аварии — он виден в crash report Atmosphère:
-                 *   0xD1 MM PP SS
-                 *   MM — сколько модулей нашёл наш обход памяти (svcQueryMemory),
-                 *   PP — у скольких из них удалось разобрать .dynsym/.dynstr,
-                 *   SS — сколько символов из двух нашлось (OpenFile, MountSdCard).
-                 * Так за один запуск видно, где обрывается цепочка.
+                 * Отчёт писать нечем (нет даже OpenFile): положение дел — в адресе аварии (виден в crash report
+                 * Atmosphère) 0xD1 MM PP SS: MM — модулей нашёл наш обход памяти (svcQueryMemory), PP — у скольких
+                 * разобраны .dynsym/.dynstr, SS — символов из двух (OpenFile, MountSdCard). Видно, где обрыв цепочки.
                  */
                 u32 modules = 0;
                 u32 parsed  = 0;
@@ -1911,19 +1916,19 @@ namespace {
                 Die(Crash_NoFsSymbols);
             }
 
-            /*
-             * SD К ЭТОМУ МОМЕНТУ УЖЕ СМОНТИРОВАНА вызывающим (OpenFsGate), и
-             * только после открытия затвора ФС. Раньше монтирование стояло прямо
-             * здесь — из-за этого игра и падала на своём nn::fs::SetAllocator
-             * (проба на консоли, Result 0x327602). Сюда результат приходит
-             * параметром, чтобы монтирование осталось в одном месте.
-             */
+            /* SD К ЭТОМУ МОМЕНТУ УЖЕ СМОНТИРОВАНА вызывающим (OpenFsGate), только после затвора ФС. Раньше монтирование
+               стояло здесь — игра падала на своём nn::fs::SetAllocator (проба на консоли, Result 0x327602). Результат
+               приходит параметром, чтобы монтирование осталось в одном месте. */
             if (!R_SUCCEEDED(mountResult)) {
                 Die(Crash_MountFailed);
             }
 
-            /* Первая строка и часы: только чтение памяти и поиск символов. */
+            /* Первая строка и часы: только чтение памяти и поиск символов. BuildID main — и при 16-байтовом
+               id (Unity, The Long Dark: прежний поиск ждал только 20 байт и давал «?»); дополняется нулями до
+               20 байт — как ModuleId в заголовке NSO. */
             g_Head = MakeLogHead();
+            g_Head.haveBuildId = g_Head.haveBuildId || ModuleBuildId(nxr::autofix::ModuleBaseOf(g_MemQuery,
+                                     g_AddrNnMain), g_Head.buildId, sizeof(g_Head.buildId)) != 0;
             g_Clock.Init(&LogsResolveSymbol);
 
             if (!OpenReport()) {
@@ -1933,23 +1938,18 @@ namespace {
             g_StartTick = NowTicks();
             Begin(nnMainAddr, openFile, mountSd, mountResult);
 
-            /*
-             * Дальше файл пишет только поток отчёта (diag::Watch): шапка уже
-             * записана, значит, делить файл не с кем. Не завёлся — строка в
-             * отчёт; это последняя запись из этого потока.
-             */
+            /* Дальше файл пишет только поток отчёта (diag::Watch): шапка записана, делить файл не с кем.
+               Не завёлся — строка в отчёт; это последняя запись из этого потока. */
             const char* watchFail = StartWatch();
             if (watchFail != nullptr) {
                 Line line;
                 WriteText(line, watchFail);
             }
+            g_FileTok.store(1, std::memory_order_release);   /* дальше файл пишут поток отчёта и хук ExecuteProgram */
 
-            /*
-             * Путь мода не собрался — отчёт об этом уже записан, поэтому не падаем
-             * сразу, а даём отчёту и его живой части идти дальше. Но сам факт
-             * отмечаем в отчёте выше, а код аварии остаётся на случай, когда отчёта
-             * нет вовсе (см. exl_main).
-             */
+            /* Путь мода не собрался — отчёт об этом уже записан, поэтому не падаем сразу, а даём отчёту и его
+               живой части идти дальше. Сам факт отмечен в отчёте выше, а код аварии остаётся на случай, когда
+               отчёта нет вовсе (см. exl_main). */
         }
 
     }
@@ -2462,8 +2462,8 @@ HOOK_DEFINE_TRAMPOLINE(NnMainHook) {
 
 #ifdef NXR_DIAG
         /* Потоки игры для сторожа — до хука OpenFile: его события уже несут
-           указатель потока (nn::os::GetCurrentThread, без svc). */
-        InstallThreadWatch();
+           указатель потока (nn::os::GetCurrentThread, без svc). И перехват nn::oe::ExecuteProgram. */
+        InstallThreadWatch(); diag::InstallExecWatch();
 #endif
 
         if (openFile != 0 && mountSd != 0 && !g_EarlyHookInstalled) {

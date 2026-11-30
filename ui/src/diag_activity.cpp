@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 
 #include <ctime>
+#include <optional>
 
 #include <mk/logs.hpp>
 
@@ -105,9 +106,20 @@ std::vector<mk::logs::ReportFile> reportsOf(const std::string& tid, const char* 
 
 }  // namespace
 
-ReportsInfo findReports(const std::string& tid) {
+ReportsInfo findReports(const std::string& tid, const std::vector<std::string>& otherTids) {
     ReportsInfo r;
     if (tid.empty()) return r;
+    if (!otherTids.empty()) {
+        // Игра из нескольких программ: отчёт любой её программы — отчёт этой игры; время — самого свежего.
+        r = findReports(tid);
+        for (const auto& o : otherTids) {
+            const ReportsInfo x = findReports(o);
+            r.diag |= x.diag;
+            r.crash |= x.crash;
+            if (x.lastWhen > r.lastWhen) r.lastWhen = x.lastWhen;   // «ГГГГ-ММ-ДД ЧЧ:ММ» сравнивается строкой
+        }
+        return r;
+    }
     std::optional<int64_t> last;
     for (const char* kind : {"diag", "gfx"}) {
         const auto files = reportsOf(tid, kind);
@@ -148,7 +160,49 @@ ReportsInfo findReports(const std::string& tid) {
     return r;
 }
 
-DiagActivity::DiagActivity(std::string gameTid) : tid_(std::move(gameTid)) {}
+DiagActivity::DiagActivity(std::string gameTid, std::vector<std::string> programTids)
+    : tid_(std::move(gameTid)), gameTid_(tid_) {
+    if (programTids.empty()) return;
+    // Программы с отчётами; открыть — ту, у которой отчёт свежее (по времени файла последнего отчёта).
+    std::vector<std::string> all{tid_};
+    for (auto& t : programTids) all.push_back(std::move(t));
+    std::optional<int64_t> best;
+    for (const auto& t : all) {
+        bool any = false;
+        for (const char* kind : {"diag", "gfx"}) {
+            const auto files = reportsOf(t, kind);
+            if (files.empty()) continue;
+            any = true;
+            const auto when = mk::plat::fileMtime(files.front().path);
+            if (when && (!best || *when > *best)) {
+                best = when;
+                tid_ = t;
+            }
+        }
+        if (any || t == gameTid_) programs_.push_back(t);
+    }
+    if (programs_.size() < 2) programs_.clear();
+}
+
+// Выбор программы игры, чьи отчёты показать (у каждой программы — своя папка отчётов).
+void DiagActivity::addProgramPicker(brls::Box* parent) {
+    if (programs_.empty()) return;
+    auto* q = makeLabel(tr("programs/diag_pick"), 19, colText());
+    q->setMarginTop(10);
+    q->setMarginBottom(4);
+    parent->addView(q);
+    for (const auto& t : programs_) {
+        auto* r = new ChoiceRow(t, t == gameTid_ ? tr("programs/name_main") : "", "");
+        r->setChecked(t == tid_);
+        if (t == tid_ && !pickFocus_) pickFocus_ = r;
+        r->onPick([this, t] {
+            tid_ = t;
+            selDiag_ = selGfx_ = 0;
+            load();
+        });
+        parent->addView(r);
+    }
+}
 
 DiagActivity::~DiagActivity() { *alive_ = false; }
 
@@ -221,6 +275,7 @@ void DiagActivity::load() {
     }
 
     body->addView(makeLabel(tr("diag/lead"), 18, colSub()));
+    addProgramPicker(body);
     const std::string dir = mk::plat::paths::kLogsDir + tid_ + "/";
     body->addView(makeLabel(trf("diag/folder", dir), 16, colSub(), true));
     if (!haveDiag && !haveGfx) {

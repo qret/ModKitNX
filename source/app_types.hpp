@@ -9,6 +9,7 @@
 #include "platform/exefs.hpp"
 #include "platform/sdk_compat.hpp"
 #include "platform/zbic_policy.hpp"
+#include "programs_logic.hpp"
 
 namespace mk::app {
 
@@ -56,6 +57,9 @@ struct GameRow {
     bool modsAvailable = false;  // есть папка модов приложения для этой игры
     plat::SdkNeed sdkNeed = plat::SdkNeed::Unknown;  // значок «нужна подмена sdk» / «sdk подменена»
     std::string gameSdk;         // sdk игры по заголовку NCA, «22.5.0»
+    // Игра из нескольких программ: наше стоит не во всех нужных программах (по квитанциям папок программ и записи
+    // games.json со страницы игры — без ncm на каждую строку). Метка «Установлено частично» вместо «Мод установлен».
+    bool partialInstall = false;
 };
 
 // Найденная sdk (строка списка выбора).
@@ -137,12 +141,24 @@ struct ModLine {
     bool hasRomfs = false, hasOwnModule = false, hasIps = false;
 };
 
+// Строка блока «Программы игры» (ProgramLine) и правила к ней — source/programs_logic.hpp.
 struct GameDetails {
     bool ok = false;
+    // Игра из нескольких программ (записей Program больше одной) или остались папки её подпрограмм с нашей
+    // квитанцией: строки по программам; пусто — однопрограммная игра, всё как раньше.
+    std::vector<ProgramLine> programs;
+    int launchesPrograms = -1;          // игра запускает свои программы (ExecuteProgram): 1 / 0 / -1 не известно
+    bool partialInstall = false;        // подмена стоит не во всех нужных программах
+    bool otherProgramsInstalled = false;  // наша квитанция есть в папке другой программы игры
+    // Прогноз («Что исправит модуль», пробелы sdk) — по объединению кода программ, которые игра запускает:
+    std::vector<std::string> forecastPrograms;    // другие программы, вошедшие в прогноз
+    std::vector<std::string> forecastNotChecked;  // их код не прочитан — в прогноз не вошли («не проверено»)
+    std::vector<std::string> zbicPrograms;        // другие программы со сжатием ZBIC
+    size_t zbicProgramFiles = 0;                  // сколько у них сжатых файлов
     GameRow row;
     bool programFound = false;
     uint64_t programId = 0;         // из заголовка NCA; если не прочитан — id приложения
-    bool programIdMismatch = false; // program id ≠ id приложения (многопрограммная игра)
+    bool programIdMismatch = false; // program id ≠ id приложения; у многопрограммной игры NCA не взята (programFound = false)
     bool fromPatch = false;
     uint32_t patchVersion = 0;
     bool rsvKnown = false;

@@ -63,6 +63,7 @@
         "ours_no": "not installed",
         "stale": "The module on the card differs from the one in the receipt — install again.",
         "program_mismatch": "This game has several programs — the program id does not match the game id. Install may refuse.",
+        "program_rejected": "This game has several programs, and the program file found belongs to another one (its id does not match the game id). It is not used: the game is not checked or changed. Details — exefs-read.txt in the logs.",
         "core_failed": "Check failed: {0}",
         "need_keys": "The system could not open the game code, and there are no console keys on the card.",
         "why_keys": "What to do?",
@@ -262,7 +263,8 @@
         "no_exefs": "Could not read the game code (exefs).",
         "module_manifest_bad": "The module inside the app is damaged (checksum mismatch).",
         "sdk_not_nnsdk": "The chosen file is not nnSdk.",
-        "no_pending_plan": "The plan is out of date — open the operation again."
+        "no_pending_plan": "The plan is out of date — open the operation again.",
+        "plan_changed": "The game files changed since the plan was shown — open the operation again. Nothing was written for this program."
     },
     "nokeys": {
         "title": "No console keys",
@@ -430,5 +432,40 @@
         "folder": "The same files are in the folder {0}",
         "no_secrets": "Inside are only reports, the console passport and the receipt — no keys and no game files.",
         "inside": "What is inside (files: {0})"
+    },
+    "programs": {
+        "title": "Game programs",
+        "launches_yes": "The game starts its other programs by itself (story modes and the like) — each program gets its own copy of the fix in its own folder.",
+        "launches_no": "The game has several programs, but does not start them by itself — the fix goes to the main program only.",
+        "launches_unknown": "The game has several programs; whether it starts them by itself is checked when the plan is built.",
+        "name_main": "Main program",
+        "name_index": "Program {0}",
+        "name_left": "Program removed by an update",
+        "st_module": "installed",
+        "st_swap": "sdk swapped only",
+        "st_none": "not installed",
+        "st_not_needed": "not needed",
+        "badge_partial": "Installed partially",
+        "ours_partial": "installed partially: {0} of {1} programs",
+        "partial_issue": "The fix is not in every program the game starts — the game may hang when it switches to such a program. Reinstall.",
+        "why_partial": "Not every program of the game has the fix — “Reinstall” puts it into each of them.",
+        "diag_pick": "Program of the game",
+        "plan_header": "Program {0} (index {1}):",
+        "plan_header_left": "Program {0} (removed by an update):",
+        "plan_skip_main": "{0}: nothing of ours in the main program folder — only the other programs are cleaned.",
+        "not_checked": "Program {0}: its code could not be read — not checked, nothing is written to its folder.",
+        "error_in": "Program {0}: {1}",
+        "warn_in": "{0}: {1}",
+        "apply_header": "Program {0}:",
+        "nothing": "There is nothing to do for any program of this game.",
+        "mod_main_only": "The mod goes to the main program only; the other programs get the fix without the mod.",
+        "forecast_not_checked": "Program {0}: its code could not be read — the check below does not include it (not checked).",
+        "forecast_all": "“What the module will fix” and the sdk gaps take the code of all programs the game starts into account.",
+        "forecast_partial": "The check takes the code of the programs the game starts into account, but {0} of them could not be read — not checked.",
+        "zbic_in": "ZBIC compression in other programs of the game: {0} files ({1})",
+        "foreign_swap_issue": "The main program has a swapped sdk that we did not put there — the other programs of the game will not get it. Choose an sdk below: it goes to the other programs only, the main program stays as it is.",
+        "foreign_swap_no_sdk": "The main program has someone else’s swapped sdk — it is left as is and not copied; the other programs get the module without an sdk swap (choose an sdk to swap it in them).",
+        "foreign_swap_chosen": "The main program has someone else’s swapped sdk — it is left as is; the chosen sdk goes to the other programs only.",
+        "zbic_unknown": "ZBIC in {0} unread programs: unknown — the installation checks their code and removes it where it is found."
     }
 }

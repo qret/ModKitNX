@@ -192,9 +192,20 @@ Bundle plan_logs_bundle(Env& env, const BundleInput& in, const MtimeFn& mtime) {
         b.lines.add(name + "   <- " + src, "logs/put", {name, src});
     };
     // отчёты модуля: все лежащие (модуль хранит последние kKeep), новый формат; нет — старый файл в корне карты
+    // Подпрограммы игры (…C001, …C002): модуль в них пишет отчёты в папку СВОЕГО program id. Имена в сборке — с
+    // program id впереди, чтобы не совпали с отчётами основной программы. Нет подпрограмм — всё как раньше.
+    std::vector<std::string> others;
+    for (const auto& t : in.program_tids)
+        if (upper(t) != tid && std::find(others.begin(), others.end(), upper(t)) == others.end()) others.push_back(upper(t));
     for (const std::string kind : {"diag", "gfx"}) {
         auto rep = list_reports(env.fs, in.logs_root, tid, kind);
         for (auto& r : rep) add_file(r.name, r.path, kind);
+        bool other_reports = false;
+        for (const auto& o : others)
+            for (auto& r : list_reports(env.fs, in.logs_root, o, kind)) {
+                add_file(o + "-" + r.name, r.path, kind);
+                other_reports = true;
+            }
         bool legacy_added = false;
         const std::string& legacy = kind == "diag" ? in.legacy_diag : in.legacy_gfx;
         if (rep.empty() && !legacy.empty() && env.fs.is_file(legacy) &&
@@ -202,7 +213,7 @@ Bundle plan_logs_bundle(Env& env, const BundleInput& in, const MtimeFn& mtime) {
             add_file(path_name(legacy), legacy, kind);
             legacy_added = true;
         }
-        if (kind == "diag" && rep.empty() && !legacy_added)
+        if (kind == "diag" && rep.empty() && !legacy_added && !other_reports)
             b.warnings.add("отчётов отладки этой игры нет — поставьте «Отладочную сборку» и запустите игру",
                            "logs/no_diag");
     }
@@ -210,13 +221,25 @@ Bundle plan_logs_bundle(Env& env, const BundleInput& in, const MtimeFn& mtime) {
     auto crashes = list_crash_files(env.fs, in.crash_dir, mtime);
     auto last = pick_last_crash(crashes, tid, [&](const std::string& p) { return read_text(env.fs, p, 16 * 1024); });
     if (last) add_file("crash-" + last->name, last->path, "crash");
-    else b.warnings.add("отчёта Atmosphère о падении этой игры нет", "logs/no_crash");
+    bool other_crash = false;
+    for (const auto& o : others) {
+        auto lo = pick_last_crash(crashes, o, [&](const std::string& p) { return read_text(env.fs, p, 16 * 1024); });
+        if (lo) {
+            add_file("crash-" + lo->name, lo->path, "crash");
+            other_crash = true;
+        }
+    }
+    if (!last && !other_crash) b.warnings.add("отчёта Atmosphère о падении этой игры нет", "logs/no_crash");
     // паспорта: приложения (прошивка, Atmosphère, emuMMC, ключи — из процесса игры их не прочесть) и модуля
     // (что загружено в процессе игры: sdk, исправления). Нужны ОБА: раньше паспорт модуля заменял паспорт
     // приложения под тем же именем, и прошивка с Atmosphère пропадали из логов (Biped 2, 11.11.2026).
     const std::string td = path_join(in.contents_dir, tid);
     const std::string mod_passport = path_join(td, "nxredirect-passport.txt");
     if (env.fs.is_file(mod_passport)) add_file("passport-module.txt", mod_passport, "passport");
+    for (const auto& o : others) {
+        const std::string op = path_join(path_join(in.contents_dir, o), "nxredirect-passport.txt");
+        if (env.fs.is_file(op)) add_file("passport-module-" + o + ".txt", op, "passport");
+    }
     if (!in.passport_text.empty()) {
         BundleItem it;
         it.name = "passport.txt";
@@ -239,6 +262,10 @@ Bundle plan_logs_bundle(Env& env, const BundleInput& in, const MtimeFn& mtime) {
     const std::string receipt = path_join(td, kReceiptName);
     if (env.fs.is_file(receipt)) add_file(kReceiptName, receipt, "receipt");
     else b.warnings.add("квитанции нет — наш модуль у этой игры не стоит", "logs/no_receipt");
+    for (const auto& o : others) {
+        const std::string orc = path_join(path_join(in.contents_dir, o), kReceiptName);
+        if (env.fs.is_file(orc)) add_file("nxredirect-" + o + ".json", orc, "receipt");
+    }
     // страховка: ни ключей, ни файлов игры (список собран явно, но проверяем ещё раз)
     for (auto& it : b.items) {
         std::string low = it.src;

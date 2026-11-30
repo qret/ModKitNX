@@ -21,7 +21,16 @@
  *      и чужого потока;
  *   8. адрес — «модуль+смещение», вне модулей — как есть;
  *   9. подробная строка открытия — ПРЕЖНИЙ формат (его разбирает приложение),
- *      короткая строка кольца приложением как открытие не считается.
+ *      короткая строка кольца приложением как открытие не считается;
+ *  5б. снимок всех потоков — только при подозрении, второй — через 10 с;
+ *  5в. сигнатура «стоит» — PC, LR и 4 верхних кадра: одинаковые PC/LR при разных
+ *      кадрах — не «стоит»; одна выборка — «первая выборка», а не «0.000 с»;
+ *  11. GNU build-id модуля любой длины (16 байт у Unity-игр), с конца окна;
+ *  12. svc ожидания по PC/PC-4, 16 байт у ключа только из доступной памяти,
+ *      группы «ждут один объект»;
+ *  13. регистры x0–x3, x19–x28 и 32 байта по каждому — только главный и его
+ *      группа, только из памяти данных/кучи;
+ *  14. событие nn::oe::ExecuteProgram — строка в файл и строка кольца.
  * Плюс «затвор нуля»: тест, не выполнивший проверок, — красный. Негативные
  * пробы (испорченные копии заголовка) — в run_watchtest.sh.
  *
@@ -240,42 +249,42 @@ static void TestWatchdog() {
     nxr::watch::Hang h;
     Expect(h.Update(false, t, 0) == State::Unknown, "без главного потока — «не знаем»");
     std::uint64_t now = 100 * S;
-    nxr::watch::Sample(t, 0x1000, 0x2000, now);
+    nxr::watch::Sample(t, 0x1000, 0x2000, 0, now);
     Expect(!nxr::watch::IsStuck(t) && h.Update(true, t, 0) == State::Running,
            "одна выборка — не зависание");
     for (int k = 1; k <= 4; ++k) {   /* 8 с */
         now += 2 * S;
-        nxr::watch::Sample(t, 0x1000, 0x2000, now);
+        nxr::watch::Sample(t, 0x1000, 0x2000, 0, now);
     }
     Expect(!nxr::watch::IsStuck(t) && h.Update(true, t, 5) == State::Running,
            "8 с без изменений — ещё не подозрение");
     now += 2 * S;
-    nxr::watch::Sample(t, 0x1000, 0x2000, now);
+    nxr::watch::Sample(t, 0x1000, 0x2000, 0, now);
     Expect(nxr::watch::StillTicks(t) == 10 * S, "стоит ровно 10 с", std::to_string(nxr::watch::StillTicks(t)));
     Expect(h.Update(true, t, 7) == State::Suspect && h.active && h.episodes == 1 &&
            h.since == 100 * S && h.opensAt == 7,
            "10 с — подозрение, эпизод открыт с начала стояния");
     now += 2 * S;
-    nxr::watch::Sample(t, 0x1000, 0x2000, now);
+    nxr::watch::Sample(t, 0x1000, 0x2000, 0, now);
     Expect(h.Update(true, t, 9) == State::Suspect && h.episodes == 1, "продолжение — тот же эпизод");
     now += 2 * S;
-    nxr::watch::Sample(t, 0x1000, 0x2004, now);   /* сменился только LR */
+    nxr::watch::Sample(t, 0x1000, 0x2004, 0, now);   /* сменился только LR */
     Expect(!nxr::watch::IsStuck(t) && nxr::watch::StillTicks(t) == 0, "смена LR сбрасывает");
     Expect(h.Update(true, t, 9) == State::Running && !h.active && h.lastLen == 14 * S &&
            h.lastEnd == now,
            "поток пошёл — эпизод закрыт, длина 14 с", std::to_string(h.lastLen / S));
     now += 2 * S;
-    nxr::watch::Sample(t, 0x1004, 0x2004, now);   /* сменился PC */
+    nxr::watch::Sample(t, 0x1004, 0x2004, 0, now);   /* сменился PC */
     Expect(nxr::watch::StillTicks(t) == 0, "смена PC сбрасывает");
 
     Track a[3];
     bool alive[3] = {true, true, false};
     for (int k = 0; k <= 5; ++k) {
-        nxr::watch::Sample(a[0], 1, 2, k * 2 * S);
-        nxr::watch::Sample(a[1], 3, 4, k * 2 * S);
+        nxr::watch::Sample(a[0], 1, 2, 0, k * 2 * S);
+        nxr::watch::Sample(a[1], 3, 4, 0, k * 2 * S);
     }
     Expect(nxr::watch::AllStuck(a, alive, 3), "все живые стоят 10 с — «все потоки стоят»");
-    nxr::watch::Sample(a[1], 5, 4, 12 * S);
+    nxr::watch::Sample(a[1], 5, 4, 0, 12 * S);
     Expect(!nxr::watch::AllStuck(a, alive, 3), "один пошёл — уже не «все»");
     bool none[3] = {false, false, false};
     Expect(!nxr::watch::AllStuck(a, none, 3), "без живых потоков — не «все стоят»");
@@ -302,7 +311,7 @@ struct Sim {
             pc += 4;
         }
         ++mainPauses;
-        nxr::watch::Sample(main, pc, 0x2000, now);
+        nxr::watch::Sample(main, pc, 0x2000, 0, now);
         const nxr::watch::State st = hang.Update(true, main, 0);
         if (full.Want(st, hang, now)) {
             otherPauses += Others;
@@ -327,22 +336,29 @@ static void TestFullSnap() {
     s.Step(false);                    /* 10 с — подозрение */
     Expect(s.full.taken == 1 && s.otherPauses == Sim::Others,
            "первый цикл подозрения — один снимок всех");
-    for (int k = 0; k < 14; ++k) {    /* ещё 28 с того же эпизода */
+    for (int k = 0; k < 4; ++k) {     /* ещё 8 с того же эпизода */
         s.Step(false);
     }
-    Expect(s.full.taken == 1, "в пределах 30 с — второго снимка нет", std::to_string(s.full.taken));
-    s.Step(false);                    /* 30 с от первого снимка */
-    Expect(s.full.taken == 2, "эпизод длится 30 с — второй снимок", std::to_string(s.full.taken));
+    Expect(s.full.taken == 1, "в пределах 10 с — второго снимка нет", std::to_string(s.full.taken));
+    s.Step(false);                    /* 10 с от первого снимка (20 с стояния) */
+    Expect(s.full.taken == 2 && s.otherPauses == 2u * Sim::Others,
+           "эпизод длится 10 с после первого снимка — второй снимок", std::to_string(s.full.taken));
+    for (int k = 0; k < 4; ++k) {     /* ещё 8 с */
+        s.Step(false);
+    }
+    Expect(s.full.taken == 2, "и снова не чаще раза в 10 с", std::to_string(s.full.taken));
+    s.Step(false);
+    Expect(s.full.taken == 3, "третий — через 10 с после второго", std::to_string(s.full.taken));
     s.Step(true);                     /* пошёл */
     for (int k = 0; k < 100; ++k) {
         s.Step(true);
     }
-    Expect(s.full.taken == 2 && s.otherPauses == 2u * Sim::Others,
+    Expect(s.full.taken == 3 && s.otherPauses == 3u * Sim::Others,
            "после эпизода снова ни одной паузы других");
     for (int k = 0; k < 5; ++k) {     /* новый эпизод */
         s.Step(false);
     }
-    Expect(s.full.taken == 3 && s.full.episode == 2, "новый эпизод — сразу снимок",
+    Expect(s.full.taken == 4 && s.full.episode == 2, "новый эпизод — сразу снимок",
            std::to_string(s.full.taken));
     nxr::watch::FullSnap f;
     nxr::watch::Hang h;
@@ -627,6 +643,326 @@ static void TestFormat() {
     Expect(Fmt(mf, &m) == "MountRom(\"rom\") = успех; имя в реестре romfs игры", "строка MountRom", Fmt(mf, &m));
 }
 
+/* ------------------------------------------------------------------ */
+/* Сигнатура: PC и LR те же, кадры — нет (The Long Dark, 29.11.2026). */
+static std::string StillOf(const nxr::watch::Track& t) {
+    char b[64];
+    nxr::logs::Out o(b, sizeof(b));
+    nxr::watch::AddStill(o, t);
+    return std::string(b, o.m_Len);
+}
+
+static void TestSignature() {
+    std::printf("[5в] сигнатура выборки — PC, LR и верхние кадры\n");
+    using nxr::watch::Track;
+    using nxr::watch::FrameSig;
+    const std::uint64_t f1[5] = {0xA0, 0xB0, 0xC0, 0xD0, 0xE0};
+    const std::uint64_t f2[5] = {0xA0, 0xB4, 0xC0, 0xD0, 0xE0};   /* другой вызывающий */
+    const std::uint64_t f3[5] = {0xA0, 0xB0, 0xC0, 0xD0, 0xEE};   /* отличие глубже 4-го кадра */
+    Expect(FrameSig(f1, 5) != FrameSig(f2, 5), "другой вызывающий — другая сигнатура");
+    Expect(FrameSig(f1, 5) == FrameSig(f3, 5), "кадры глубже 4-го в сигнатуру не входят");
+    Expect(FrameSig(f1, 3) != FrameSig(f1, 4) && FrameSig(f1, 0) == FrameSig(nullptr, 0),
+           "число кадров (до 4) входит в сигнатуру; без кадров — одна и та же");
+
+    /* Общая обёртка ожидания: PC/LR одинаковы, а поток между ожиданиями работает. */
+    Track t;
+    nxr::watch::Hang h;
+    std::uint64_t now = 0;
+    for (int k = 0; k <= 10; ++k) {   /* 20 с, вызывающий каждый раз другой */
+        now = static_cast<std::uint64_t>(k) * 2 * S;
+        nxr::watch::Sample(t, 0x170124, 0x145930, FrameSig(k % 2 ? f1 : f2, 5), now);
+        h.Update(true, t, 0);
+    }
+    Expect(!nxr::watch::IsStuck(t) && h.episodes == 0,
+           "одинаковые PC/LR, разные кадры — не «стоит», эпизода нет", std::to_string(h.episodes));
+    Expect(StillOf(t) == "сдвинулся с прошлой выборки", "строка: «сдвинулся с прошлой выборки»", StillOf(t));
+    for (int k = 1; k <= 5; ++k) {    /* теперь те же кадры 10 с */
+        nxr::watch::Sample(t, 0x170124, 0x145930, FrameSig(f2, 5), now + static_cast<std::uint64_t>(k) * 2 * S);
+    }
+    Expect(nxr::watch::IsStuck(t) && nxr::watch::StillTicks(t) == 10 * S,
+           "одинаковые PC/LR и кадры 10 с — «стоит»");
+    Expect(StillOf(t) == "стоит 10.000 с", "строка: «стоит 10.000 с»", StillOf(t));
+
+    Track one;
+    nxr::watch::Sample(one, 0x1000, 0x2000, 7, 50 * S);
+    Expect(StillOf(one) == "первая выборка", "одна выборка — «первая выборка», не «0.000 с»", StillOf(one));
+    Expect(StillOf(Track {}) == "первая выборка", "без выборок — тоже «первая выборка»");
+}
+
+/* ------------------------------------------------------------------ */
+/* Запись note с build-id: n — descsz. */
+static void PutNote(std::vector<unsigned char>& b, std::size_t at, std::uint32_t n, unsigned char fill) {
+    Put32(b, at, 4);
+    Put32(b, at + 4, n);
+    Put32(b, at + 8, 3);
+    b[at + 12] = 'G'; b[at + 13] = 'N'; b[at + 14] = 'U'; b[at + 15] = 0;
+    for (std::uint32_t i = 0; i < n; ++i) {
+        b[at + 16 + i] = static_cast<unsigned char>(fill + i);
+    }
+}
+
+/* Прежний поиск (nxr::autofix::FindBuildId): заголовок с descsz только 0x14. */
+static bool OldFindBuildId20(const unsigned char* p, std::size_t n, unsigned char out[20]) {
+    static const unsigned char Hdr[16] = {4, 0, 0, 0, 0x14, 0, 0, 0, 3, 0, 0, 0, 'G', 'N', 'U', 0};
+    for (std::size_t i = 0; i + 36 <= n; ++i) {
+        if (std::memcmp(p + i, Hdr, 16) == 0) {
+            std::memcpy(out, p + i + 16, 20);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void TestBuildId() {
+    std::printf("[11] GNU build-id модуля\n");
+    unsigned char id[32];
+    /* Как main The Long Dark: descsz 0x10, запись за 0x20 байт до конца сегмента. */
+    std::vector<unsigned char> ro(0x4000, 0x55);
+    PutNote(ro, ro.size() - 0x20, 0x10, 0xE4);
+    std::memset(id, 0, sizeof(id));
+    std::size_t n = nxr::watch::FindNoteBuildId(ro.data(), ro.size(), id, sizeof(id));
+    Expect(n == 0x10 && id[0] == 0xE4 && id[15] == 0xE4 + 15, "16-байтовый id (Unity) найден",
+           std::to_string(n));
+    unsigned char old[20];
+    Expect(!OldFindBuildId20(ro.data(), ro.size(), old),
+           "прежний поиск (только 0x14) его не находил — отсюда «BuildID=?»");
+    /* Как sdk: descsz 0x14 за 0x24 до конца; плюс ложная запись раньше — берётся последняя. */
+    std::vector<unsigned char> sdk(0x4000, 0);
+    PutNote(sdk, 0x100, 0x14, 0x10);
+    PutNote(sdk, sdk.size() - 0x24, 0x14, 0x5C);
+    n = nxr::watch::FindNoteBuildId(sdk.data(), sdk.size(), id, sizeof(id));
+    Expect(n == 0x14 && id[0] == 0x5C, "20-байтовый id; из двух — последний (как creport)");
+    unsigned char small[16];
+    small[15] = 0;
+    n = nxr::watch::FindNoteBuildId(sdk.data(), sdk.size(), small, sizeof(small));
+    Expect(n == 0x14 && small[15] == 0x5C + 15, "в буфер 16 байт — первые 16, длина честная");
+    /* Обрезанная запись в конце окна — не id; пусто и мусор — 0. */
+    std::vector<unsigned char> cut(0x40, 0);
+    PutNote(cut, 0x40 - 0x18, 0x8, 1);
+    Put32(cut, 0x40 - 0x18 + 4, 0x14);   /* descsz больше, чем осталось */
+    Expect(nxr::watch::FindNoteBuildId(cut.data(), cut.size(), id, sizeof(id)) == 0,
+           "запись за краем окна — не id");
+    std::vector<unsigned char> junk(0x1000, 0xFF);
+    Expect(nxr::watch::FindNoteBuildId(junk.data(), junk.size(), id, sizeof(id)) == 0 &&
+           nxr::watch::FindNoteBuildId(nullptr, 100, id, sizeof(id)) == 0 &&
+           nxr::watch::FindNoteBuildId(junk.data(), 16, id, sizeof(id)) == 0,
+           "мусор, пустой указатель, короткое окно — 0");
+    /* Печать в списке модулей: первые 16 байт или «?». */
+    static nxr::watch::Modules<4> m;
+    m.Clear();
+    unsigned char bid[20];
+    for (int i = 0; i < 20; ++i) {
+        bid[i] = static_cast<unsigned char>(0xA0 + i);
+    }
+    m.Add(0x1000, 0x2000, "nnSdk", 5, bid, 20);
+    m.Add(0x3000, 0x4000, "main", 4);
+    auto f = [](nxr::logs::Out& o, const void* p) {
+        nxr::watch::AddBuildId(o, *static_cast<const nxr::watch::Module*>(p));
+    };
+    Expect(Fmt(f, &m.m[0]) == "A0A1A2A3A4A5A6A7A8A9AAABACADAEAF", "BuildId — первые 16 байт HEX", Fmt(f, &m.m[0]));
+    Expect(Fmt(f, &m.m[1]) == "?", "не найден — «?»", Fmt(f, &m.m[1]));
+}
+
+/* ------------------------------------------------------------------ */
+/* svc ожидания и «ждут один объект». */
+static void TestWait() {
+    std::printf("[12] объект ожидания\n");
+    using nxr::watch::WaitInfo;
+    using nxr::watch::WaitKey;
+    /* Обёртки nnSdk 19.3.13 (nnSdk+0x170114..): svc 0x1a; ret; svc 0x1b; ret; svc 0x1c; ret. */
+    alignas(16) static std::uint32_t code[6] = {0xD4000341u, 0xD65F03C0u, 0xD4000361u, 0xD65F03C0u,
+                                                0xD4000381u, 0xD65F03C0u};
+    alignas(16) static unsigned char key[64];
+    const std::uint64_t cb = reinterpret_cast<std::uintptr_t>(code);
+    const std::uint64_t kb = reinterpret_cast<std::uintptr_t>(key);
+    auto readable = [&](std::uint64_t a, std::uint64_t n) {
+        return (a >= cb && a + n <= cb + sizeof(code)) || (a >= kb && a + n <= kb + sizeof(key));
+    };
+    auto read32 = [&](std::uint64_t a, std::uint32_t* v) {
+        if (!readable(a, 4)) {
+            return false;
+        }
+        std::memcpy(v, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(a)), 4);
+        return true;
+    };
+    Expect(nxr::watch::SvcAtPc(read32, cb + 16) == 0x1C, "PC на svc (Mesosphère отмотал PC) — 0x1c");
+    Expect(nxr::watch::SvcAtPc(read32, cb + 20) == 0x1C, "PC за svc — по PC-4 — 0x1c");
+    Expect(nxr::watch::SvcAtPc(read32, cb + 4) == 0x1A, "ArbitrateLock — 0x1a");
+    Expect(nxr::watch::SvcAtPc(read32, cb + 0x1000) == -1 && nxr::watch::SvcAtPc(read32, cb + 18) == -1,
+           "код не читается или PC не выровнен — не svc");
+    Expect(std::string(nxr::watch::SvcWaitName(0x1C)).rfind("WaitProcessWideKeyAtomic", 0) == 0 &&
+           nxr::watch::SvcWaitName(0x1B) == nullptr && !nxr::watch::IsWaitSvc(0x0B),
+           "подпись svc; сон — не ожидание объекта");
+
+    for (int i = 0; i < 64; ++i) {
+        key[i] = static_cast<unsigned char>(i);
+    }
+    /* Mesosphère: x0–x3 нули, x19/x20 — адреса из вызывающего. */
+    WaitInfo w;
+    nxr::watch::FillWait(w, 0, 0, 0, 0, kb + 0x14, kb + 0x1000000, cb + 16, readable);
+    Expect(w.svc == 0x1C && w.memOk[0] && w.memAt[0] == kb + 0x10 && w.mem[0][0] == 0x10 && w.mem[0][15] == 0x1F &&
+           !w.memOk[1], "без аргументов: 16 байт у x19 (выровнено), x20 вне памяти — не читается");
+    WaitInfo wa;
+    nxr::watch::FillWait(wa, kb + 0x30, kb + 0x24, 7, ~0ull, 0, 0, cb + 20, readable);
+    Expect(wa.svc == 0x1C && wa.memOk[0] && wa.memAt[0] == kb + 0x20 && wa.mem[0][4] == 0x24 && !wa.memOk[1],
+           "есть аргументы: 16 байт у ключа x1");
+    WaitInfo ws;
+    nxr::watch::FillWait(ws, 0, 0, 0, 0, kb, kb, cb + 0x1000, readable);
+    Expect(ws.svc == -1 && !ws.memOk[0] && !ws.memOk[1], "не на svc — память не читается");
+
+    char buf[512];
+    nxr::logs::Out o(buf, sizeof(buf));
+    nxr::watch::AddWaitLines(o, w, 2);
+    const std::string s(buf, o.m_Len);
+    Expect(s.find("ждёт: svc 0x1c WaitProcessWideKeyAtomic") != std::string::npos &&
+           s.find("x0-x3=0 (") != std::string::npos && s.find("объект W2") != std::string::npos &&
+           s.find("10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f") != std::string::npos &&
+           s.find("не читается") != std::string::npos,
+           "строки ожидания: svc, x0–x3=0, группа, 16 байт сырым hex, «не читается»", s);
+    nxr::logs::Out o2(buf, sizeof(buf));
+    nxr::watch::AddWaitLines(o2, ws, 0);
+    Expect(o2.m_Len == 0, "не на svc ожидания — строк нет");
+
+    /* Группы: главный и п1 — та же обёртка (LR) и те же x19/x20; п2 — другой x20;
+       п3 — те же регистры, но другое место вызова; п4, п5 — по аргументам, разные LR;
+       п6 — сон; п7 — как главный, но не учитывается. */
+    const std::uint64_t z[4] = {0, 0, 0, 0}, a1[4] = {0, 0x500, 0, 0};
+    WaitKey k[8] = {
+        nxr::watch::MakeWaitKey(0x1C, z, 0x145930, 0x100, 0x200),
+        nxr::watch::MakeWaitKey(0x1C, z, 0x145930, 0x100, 0x200),
+        nxr::watch::MakeWaitKey(0x1C, z, 0x145930, 0x100, 0x204),
+        nxr::watch::MakeWaitKey(0x1C, z, 0x1459b8, 0x100, 0x200),
+        nxr::watch::MakeWaitKey(0x1A, a1, 0x1111, 1, 2),
+        nxr::watch::MakeWaitKey(0x1A, a1, 0x2222, 3, 4),
+        nxr::watch::MakeWaitKey(0x0B, z, 0x145930, 0x100, 0x200),
+        nxr::watch::MakeWaitKey(0x1C, z, 0x145930, 0x100, 0x200),
+    };
+    bool use[8] = {true, true, true, true, true, true, true, false};
+    int g[8];
+    const int ng = nxr::watch::AssignWaitGroups(k, use, 8, g);
+    Expect(ng == 2 && g[0] == 1 && g[1] == 1 && g[2] == 0 && g[3] == 0 && g[4] == 2 && g[5] == 2 && g[6] == 0 &&
+           g[7] == 0, "группы: те же svc+LR+x19/x20; по аргументам — без LR; сон и неучтённые — вне групп",
+           std::to_string(ng) + " " + std::to_string(g[0]) + std::to_string(g[1]) + std::to_string(g[2]) +
+               std::to_string(g[3]) + std::to_string(g[4]) + std::to_string(g[5]));
+
+    static nxr::watch::WaitGroups<8> wg;
+    static nxr::watch::Modules<2> mods;
+    mods.Clear();
+    mods.Add(0x100000, 0x300000, "nnSdk", 5);
+    WaitInfo wi[3];
+    for (int i = 0; i < 3; ++i) {
+        wi[i].svc = 0x1C;
+        wi[i].x19 = 0x100;
+        wi[i].x20 = i == 2 ? 0x204 : 0x200;
+        wg.Set(i, true, wi[i], 0x145930 + 0x100000);
+    }
+    wg.Finish(3);
+    char pb[1024];
+    nxr::logs::Out po(pb, sizeof(pb));
+    wg.Print(po, mods);
+    const std::string ps(pb, po.m_Len);
+    Expect(wg.groups == 1 && wg.GroupOf(0) == 1 && wg.GroupOf(2) == 0 && wg.GroupOf(99) == 0 &&
+           ps.find("W1: svc 0x1c LR=nnSdk+0x145930 x19=0x100 x20=0x200 — потоков 2: главный п1") != std::string::npos,
+           "печать группы: svc, LR как модуль+смещение, потоки", ps);
+}
+
+/* ------------------------------------------------------------------ */
+/* Регистры и память по ним: только главный и его группа, только из «данных». */
+struct FakeGpr { std::uint64_t x; };
+
+static void TestRegDump() {
+    std::printf("[13] регистры и память по ним при подозрении\n");
+    using nxr::watch::WaitInfo;
+    alignas(16) static unsigned char heap[128];
+    for (int i = 0; i < 128; ++i) {
+        heap[i] = static_cast<unsigned char>(0x80 + i);
+    }
+    const std::uint64_t hb = reinterpret_cast<std::uintptr_t>(heap);
+    auto isData = [&](std::uint64_t a, std::uint64_t n) { return a >= hb && a + n <= hb + sizeof(heap); };
+    auto noCode = [](std::uint64_t, std::uint64_t) { return false; };
+
+    /* Контекст: x0..x28 (у потока в svc x0–x3 — нули, как у Mesosphère). */
+    FakeGpr g[29] = {};
+    g[19].x = hb + 8;            /* указатель в «кучу» */
+    g[20].x = hb + 120;          /* хвост за краем: [a, a+32) не целиком — не читать */
+    g[21].x = 0x5;               /* число, не указатель */
+    g[28].x = 0x1234567;         /* вне памяти данных */
+    WaitInfo w[4];
+    for (int i = 0; i < 4; ++i) {
+        nxr::watch::FillWaitRegs(w[i], g, 0, noCode);
+        w[i].svc = 0x1C;
+        w[i].x19 = 0x100;
+        w[i].x20 = i == 2 ? 0x204 : 0x200;   /* п2 ждёт другой объект */
+    }
+    Expect(w[0].reg[0] == 0 && w[0].reg[4] == hb + 8 && w[0].reg[13] == 0x1234567 && nxr::watch::RegNo(4) == 19 &&
+           nxr::watch::RegNo(13) == 28, "x0–x3 и x19–x28 из контекста по порядку");
+    static nxr::watch::WaitGroups<8> wg;
+    for (int i = 0; i < 4; ++i) {
+        wg.Set(i, i != 3, w[i], 0x145930);   /* п3 не учитывается */
+    }
+    wg.Finish(4);
+    static nxr::watch::RegDumps<4> rd;
+    rd.Take(wg, [&](int i) { return wg.use[i] ? &w[i] : nullptr; }, isData, 70 * S);
+    Expect(rd.n == 2 && rd.d[0].thread == 0 && rd.d[1].thread == 1 && !rd.more,
+           "только главный и ждущие один объект с ним (п2 — другой объект, п3 — не учтён)", std::to_string(rd.n));
+    const nxr::watch::RegDump& r = rd.d[0];
+    Expect(r.ok[4] && r.mem[4][0] == 0x88 && r.mem[4][31] == 0x88 + 31 && !r.ok[5] && !r.ok[6] && !r.ok[13] && !r.ok[0],
+           "32 байта по указателю в данные; хвост за краем, число, вне памяти, ноль — не читаются");
+
+    static nxr::watch::Modules<2> mods;
+    mods.Clear();
+    char pb[4096];
+    nxr::logs::Out o(pb, sizeof(pb));
+    rd.Print(o, mods, 50 * S);
+    const std::string ps(pb, o.m_Len);
+    char w0[40];
+    std::snprintf(w0, sizeof(w0), "[0x%llx ", static_cast<unsigned long long>(0x8f8e8d8c8b8a8988ull));
+    Expect(ps.find("снимок при подозрении на +20.000 с") != std::string::npos && ps.find("  главный:") != std::string::npos &&
+           ps.find("  п1:") != std::string::npos && ps.find(w0) != std::string::npos &&
+           ps.find("x21= 0x5  (не данные/куча — память не читается)") != std::string::npos &&
+           ps.find("x21= 0x5") != std::string::npos && ps.find("x0 = 0x0\r\n") != std::string::npos,
+           "печать: время, потоки, 4 слова LE, регистры и отказы", ps.substr(0, 400));
+
+    /* Главный ни с кем не ждёт — только он; потоков в группе больше K — помечено. */
+    static nxr::watch::WaitGroups<8> solo;
+    solo.Set(0, true, w[2], 0x145930);
+    solo.Set(1, true, w[0], 0x145930);
+    solo.Finish(2);
+    rd.Take(solo, [&](int i) { return solo.use[i] ? &w[i == 0 ? 2 : 0] : nullptr; }, isData, 0);
+    Expect(rd.n == 1 && rd.d[0].thread == 0, "главный без группы — только главный");
+    static nxr::watch::RegDumps<1> one;
+    one.Take(wg, [&](int i) { return wg.use[i] ? &w[i] : nullptr; }, isData, 0);
+    Expect(one.n == 1 && one.more, "больше K потоков — первые K и пометка");
+}
+
+/* ------------------------------------------------------------------ */
+/* nn::oe::ExecuteProgram: строка события (в файл — сразу из хука). */
+static void TestExec() {
+    std::printf("[14] запуск своей программы (nn::oe::ExecuteProgram)\n");
+    char b[256];
+    nxr::logs::Out o(b, sizeof(b));
+    nxr::watch::FormatExec(o, 1, 64, 5 * S + S / 1000 * 250);
+    const std::string s(b, o.m_Len);
+    Expect(s == "ExecuteProgram: игра запускает свою программу index 1 (размер параметра 64) на +5.250 с от "
+                "начала отчёта; дальше процесс игры завершается", "строка в файл: index, размер, время", s);
+    Event e {};
+    e.kind   = nxr::watch::KindExec;
+    e.number = 2;
+    e.result = 8;
+    e.tick   = 61 * S;
+    auto sh = [](nxr::logs::Out& out, const void* p) {
+        nxr::watch::FormatShort(out, *static_cast<const Event*>(p), 60 * S, 0);
+    };
+    const std::string k = Fmt(sh, &e);
+    Expect(k == "  +1.000 с  главный ExecuteProgram: игра запускает свою программу index 2 (размер параметра 8)",
+           "строка кольца: поток, index, размер, без «#» и «подменено»", k);
+    char b2[128];
+    nxr::logs::Out o2(b2, sizeof(b2));
+    nxr::watch::FormatExec(o2, -1, 0, ~0ull);
+    Expect(std::string(b2, o2.m_Len).find("index 0 (отрицательный: 0xffffffff)") != std::string::npos,
+           "отрицательный index — честно", std::string(b2, o2.m_Len));
+}
+
 int main(int argc, char** argv) {
     g_GameNpdm = argc > 1 ? argv[1] : std::getenv("NXR_GAME_NPDM");
     if (g_GameNpdm != nullptr && g_GameNpdm[0] == '\0') {
@@ -643,6 +979,11 @@ int main(int argc, char** argv) {
     TestHandleOffset();
     TestAddr();
     TestFormat();
+    TestSignature();
+    TestBuildId();
+    TestWait();
+    TestRegDump();
+    TestExec();
     std::printf("проверок: %d, красных: %d\n", g_Checks, g_Failed);
     /* Затвор нуля: тест без проверок (или с выключенными блоками) — красный. */
     if (g_Checks < 60) {

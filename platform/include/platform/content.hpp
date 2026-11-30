@@ -12,6 +12,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "platform/version.hpp"
 
@@ -32,10 +33,29 @@ struct ProgramNca {
 
     bool rsvKnown = false;               // required_system_version из ncm, «как записано при установке»
     uint32_t requiredSystemVersion = 0;
+
+    // Выбор программы (mk/program.hpp): программа appId (с домашнего экрана — индекс 0, program id = id приложения),
+    // запись Program по её id_offset; на запасном пути (по типу) program id из заголовка NCA сверяется.
+    uint64_t programId = 0;              // с каким program id открывать exefs (mk::program::Decision::program_id)
+    bool programChecked = false;         // найдено по id_offset или program id из заголовка совпал
+    bool programMismatch = false;        // program id из заголовка ≠ appId (мультипрограммная — found = false)
+    uint64_t mismatchProgramId = 0;      // program id из заголовка той NCA
+    std::string selectNote;              // строка журнала выбора (mk::program::note_text)
 };
 
-// Ищет program NCA: сначала патч (appId | 0x800 [Г]), потом база; хранилища SdCard → BuiltInUser → GameCard.
+// Ищет program NCA программы appId: сначала патч (appId | 0x800 [Г]), потом база; хранилища SdCard → BuiltInUser →
+// GameCard. Запись Program — по id_offset (ncm 5.0.0+; заголовок не читается). Отказ или старая прошивка —
+// запасной вызов по типу со сверкой program id: другая программа мультипрограммной игры (в cnmt > 1 Program) не
+// берётся; у однопрограммной — берётся, как раньше, с флагом programMismatch. Строка — в selectNote/programSelectNote.
 bool findProgramNca(uint64_t appId, ProgramNca& out);
+
+// Программы игры appId: id_offset всех записей Program в cnmt записи, из которой берётся код (патч приоритетнее
+// базы, как findProgramNca), по возрастанию без повторов. Список ncm читается постранично. false — записи нет или
+// ncm отказал (out пуст). У однопрограммной игры — {0}.
+bool listProgramOffsets(uint64_t appId, std::vector<uint8_t>& out);
+
+// Последняя строка выбора программы для appId (для exefs-read.txt); не искали — "".
+std::string programSelectNote(uint64_t appId);
 
 struct NcaHeaderInfo {
     bool ok = false;

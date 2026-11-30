@@ -43,6 +43,7 @@ private:
     void returnToList(bool removal);
     void buildHeader(brls::Box* body);
     void buildState(brls::Box* body);
+    void buildPrograms(brls::Box* body);   // «Программы игры» — только у игры из нескольких программ
     void buildSdk(brls::Box* body);
     void buildFixes(brls::Box* body);
     void refreshFixes();

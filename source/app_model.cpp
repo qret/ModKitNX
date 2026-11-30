@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 
 #include <mk/cache.hpp>
+#include <mk/program.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -124,8 +125,41 @@ SwapState swapState(uint64_t id, C::GameEntry* entry, bool bypass, bool& dirty) 
 
 // Метки строки — ОДИН способ для списка, строки после операции и страницы игры: квитанция (stat), моды (stat),
 // подмена (swapState), значок sdk (adviseSdk по sdk игры из NCA и подмене, без списка найденных).
+ProgramLine programLineOf(uint64_t pid, int index, int launches) {
+    ProgramLine l;
+    l.id = pid;
+    l.tid = plat::paths::tidHex(pid);
+    l.index = index;
+    const bridge::ReceiptBrief rb = bridge::receiptBrief(l.tid);
+    l.installed = rb.ours;
+    l.module = rb.ours && rb.module;
+    l.swap = rb.ours && rb.swap;
+    l.target = programIsTarget(index, l.installed, launches);
+    return l;
+}
+
+// Строки программ по id_offset записей Program (индекс 0 — сама игра, первой).
+std::vector<ProgramLine> programLinesOf(uint64_t appId, const std::vector<uint8_t>& offs, int launches) {
+    std::vector<ProgramLine> v;
+    v.push_back(programLineOf(appId, 0, launches));
+    const uint64_t base = mk::program::application_base(appId);
+    for (uint8_t o : offs)
+        if (o != 0) v.push_back(programLineOf(base + o, o, launches));
+    return v;
+}
+
 SwapState fillRowLabels(GameRow& r, const plat::Version3& fw, C::GameEntry* entry, bool bypass, bool& dirty) {
     r.ourInstalled = fileExists(receiptPathFor(r.id));
+    // Игра из нескольких программ (известна по записи games.json со страницы игры — ncm здесь не зовётся): частичная
+    // установка — по квитанциям папок её программ.
+    r.partialInstall = false;
+    if (entry && entry->program_offsets.size() > 1) {
+        const int launches = entry->launches_programs ? (*entry->launches_programs ? 1 : 0) : -1;
+        std::vector<ProgramLine> lines = programLinesOf(r.id, entry->program_offsets, launches);
+        const int eff = effectiveLaunches(launches, lines);
+        if (eff != launches) retarget(lines, eff);
+        r.partialInstall = partialInstall(lines);
+    }
     r.modsAvailable = fileExists(plat::paths::kModsDir + r.tid);
     const SwapState s = swapState(r.id, entry, bypass, dirty);
     const plat::SdkAdvice a = plat::adviseSdk(plat::Version3::fromString(r.gameSdk), plat::Version3{}, fw, s.present,
@@ -149,6 +183,110 @@ bool openExefs(const GameDetails& d, plat::ExefsMount& mount) {
     if (!plat::findProgramNca(d.row.id, nca)) return false;
     plat::ExefsReport rep;
     return mount.open(d.programId, nca, rep);
+}
+
+// ---------------- игра из нескольких программ (30.11.2026)
+
+// Строки блока «Программы игры»: записи Program (ncm) и папки подпрограмм с нашей квитанцией. Однопрограммная игра
+// без таких папок — пусто (всё как раньше).
+void fillPrograms(GameDetails& d, const std::vector<uint8_t>& offs) {
+    const std::vector<std::string> subs = bridge::ourSubprograms(ctxFor(d.row, false));
+    if (offs.size() <= 1 && subs.empty()) return;
+    d.programs = programLinesOf(d.row.id, offs, d.launchesPrograms);
+    std::set<std::string> seen;
+    for (const auto& l : d.programs) seen.insert(l.tid);
+    for (const auto& t : subs)
+        if (!seen.count(t)) d.programs.push_back(programLineOf(std::stoull(t, nullptr, 16), -1, d.launchesPrograms));
+    // Признак не известен, а наше в подпрограмме стоит — игра запускает свои программы (ставили мы их только так).
+    const int eff = effectiveLaunches(d.launchesPrograms, d.programs);
+    if (eff != d.launchesPrograms) {
+        MK_LOG("model: programs %s: launches unknown, our subprogram installed - treated as launching", d.row.tid.c_str());
+        d.launchesPrograms = eff;
+        retarget(d.programs, eff);
+    }
+    for (const auto& l : d.programs)
+        if (l.index != 0 && l.installed) d.otherProgramsInstalled = true;
+    d.partialInstall = partialInstall(d.programs);
+    MK_LOG("model: programs %s: %zu (launches=%d partial=%d others=%d)", d.row.tid.c_str(), d.programs.size(),
+           d.launchesPrograms, d.partialInstall, d.otherProgramsInstalled);
+}
+
+// Папки подпрограмм с нашей квитанцией (живьём) — строками.
+std::vector<ProgramLine> ourSubLines(const GameDetails& d) {
+    std::vector<ProgramLine> v;
+    for (const auto& t : bridge::ourSubprograms(ctxFor(d.row, false))) v.push_back(programLineOf(std::stoull(t, nullptr, 16), -1, 0));
+    return v;
+}
+
+// На какие программы идёт операция (правило — programTargets). Признак «запускает» не известен — по коду игры сейчас.
+std::vector<uint64_t> planTargets(OpKind op, const GameDetails& d, int& launches) {
+    const bool needsCode = (op == OpKind::Install || op == OpKind::SdkSwap);
+    launches = d.launchesPrograms;
+    if (needsCode && launches < 0) {
+        bool multi = false;
+        for (const auto& l : d.programs) multi |= l.index > 0;
+        if (multi) {
+            plat::ExefsMount m;
+            if (openExefs(d, m)) launches = bridge::exefsLaunchesPrograms() ? 1 : 0;
+            m.close();
+            MK_LOG("model: %s launches programs (live): %d", d.row.tid.c_str(), launches);
+        }
+    }
+    return programTargets(d.row.id, d.programs, needsCode, op == OpKind::SdkUnswap, launches,
+                          (d.programs.empty() || needsCode) ? std::vector<ProgramLine>{} : ourSubLines(d));
+}
+
+// Записать в games.json, какие у игры программы и запускает ли она их (для метки «Установлено частично» в списке без
+// ncm). launches < 0 — прежнее значение не затирается. Только у игр с программами больше одной.
+void rememberPrograms(const GameDetails& d, int launches) {
+    std::vector<uint8_t> offs;
+    for (const auto& l : d.programs)
+        if (l.index >= 0) offs.push_back(static_cast<uint8_t>(l.index));
+    if (offs.size() <= 1) return;
+    std::lock_guard<std::mutex> lock(g_gamesMtx);
+    loadGamesCacheLocked();
+    auto it = g_games.games.find(d.row.tid);
+    if (it == g_games.games.end()) return;
+    C::GameEntry& e = it->second;
+    std::optional<bool> l = e.launches_programs;
+    if (launches >= 0) l = launches == 1;
+    if (e.program_offsets == offs && e.launches_programs == l) return;
+    e.program_offsets = offs;
+    e.launches_programs = l;
+    saveGamesCacheLocked();
+}
+
+// Подмена легла: её отпечаток и опознание — сразу в games.json (файл тот же, что в плане, — без чтения целиком).
+void rememberSwap(const GameDetails& d, const bridge::SdkProbe& swapped) {
+    if (!swapped.isNso) return;
+    mk::Env e = env();
+    const std::string path = swapPathFor(d.row.id);
+    try {
+        const C::FileStamp stamp = C::stamp_file(e, path, plat::fileMtime);
+        std::lock_guard<std::mutex> lock(g_gamesMtx);
+        loadGamesCacheLocked();
+        auto it = g_games.games.find(d.row.tid);
+        if (it != g_games.games.end()) {
+            it->second.swap = C::SwapInfo{stamp, swapped.isNnSdk, swapped.isNnSdk ? swapped.mwVersion : "",
+                                          swapped.sha256};
+            saveGamesCacheLocked();
+        }
+    } catch (const std::exception& ex) {
+        MK_LOG("model: swap stamp %s: %s", path.c_str(), ex.what());   // кэш — только ускорение
+    }
+}
+
+Text programText(const char* key, const std::string& tid, const Text& inner) {
+    Text t = textOf(key, {tid});
+    t.sub.push_back(inner);
+    t.fallback = tid + ": " + (inner.fallback.empty() ? inner.key : inner.fallback);
+    return t;
+}
+
+int indexOf(const GameDetails& d, uint64_t pid) {
+    for (const auto& l : d.programs)
+        if (l.id == pid) return l.index;
+    return -1;
 }
 
 }  // namespace
@@ -229,7 +367,7 @@ std::vector<GameRow> Model::loadGames(bool bypassCache) {
             tHdr += plat::nowMs() - t;
             if (!key.empty()) {
                 C::GameEntry& ne = g_games.games[r.tid];   // подмену (по отпечатку) из прежней записи не теряем
-                ne.key = key;
+                C::set_entry_key(ne, key);   // другое содержимое — набор программ узнает страница игры заново
                 ne.name = r.name;
                 ne.version = r.version;
                 ne.game_sdk = r.gameSdk;
@@ -339,9 +477,16 @@ GameDetails Model::loadDetails(const GameRow& row, bool bypassCache) {
         if ((!d.rsvKnown || nca.requiredSystemVersion == 0) && hdr.sdkAddon.major > 0)
             d.requiredFwBySdkMajor = hdr.sdkAddon.major;
         d.hasRightsId = hdr.hasRightsId;
+        // Как до выбора по id_offset: program id — из заголовка (заголовок здесь всё равно читается ради sdk).
         if (hdr.programId != 0) d.programId = hdr.programId;
         d.programIdMismatch = (hdr.programId != 0 && hdr.programId != row.id);
     }
+    // Программы игры (ncm): больше одной — проверка узнаёт и «запускает ли игра свои программы».
+    std::vector<uint8_t> offs;
+    (void)plat::listProgramOffsets(row.id, offs);
+    // NCA другой программы мультипрограммной игры findProgramNca не берёт (programFound = false), причина — в
+    // журнале выбора (exefs-read.txt); у однопрограммной — флаг, как раньше.
+    if (nca.programMismatch) d.programIdMismatch = true;
 
     // Метки строки (то, что увидит список) и подмена sdk — тем же способом, что в списке.
     SwapState sw;
@@ -375,11 +520,39 @@ GameDetails Model::loadDetails(const GameRow& row, bool bypassCache) {
     keys.fw = ci.firmware.valid ? ci.firmware.toString() : "?";
     keys.ams = ci.amsKnown ? ci.atmosphere.toString() : "?";
     keys.useCache = !bypassCache;
+    keys.programCount = offs.size() > 1 ? offs.size() : 1;
     plat::ExefsMount mount;
     auto opener = [&](plat::ExefsReport& rep) { return d.programFound && mount.open(d.programId, nca, rep); };
+    // Другие программы — для прогноза по всем программам (если игра их запускает; решает проверка): exefs каждой —
+    // по очереди, после закрытия индекса 0.
+    plat::ExefsMount subMount;
+    if (offs.size() > 1) {
+        const uint64_t base = mk::program::application_base(row.id);
+        for (uint8_t o : offs) {
+            if (o == 0) continue;
+            bridge::CheckKeys::Program pr;
+            pr.id = base + o;
+            pr.tid = plat::paths::tidHex(pr.id);
+            pr.index = o;
+            const uint64_t pid = pr.id;
+            pr.open = [&subMount, pid](plat::ExefsReport& rep) {
+                plat::ProgramNca pn;
+                return plat::findProgramNca(pid, pn) && subMount.open(pid, pn, rep);
+            };
+            keys.programs.push_back(std::move(pr));
+        }
+        keys.closeMain = [&mount] { mount.close(); };
+        keys.closeProgram = [&subMount] { subMount.close(); };
+    }
     bridge::checkGame(ctxFor(row, false), keys, opener, sw.present ? swapPathFor(row.id) : std::string(), sw.sha, cand, d);
     mount.close();
+    subMount.close();
     d.mods = bridge::findMods(ctxFor(row, false));
+    fillPrograms(d, offs);
+    if (!d.programs.empty()) {
+        d.row.partialInstall = d.partialInstall;   // список получит ту же метку (onRowChanged)
+        rememberPrograms(d, d.launchesPrograms);
+    }
 
     // Блок sdk: вывод простыми словами.
     d.sdk.advice = plat::adviseSdk(hdr.sdkAddon, plat::Version3::fromString(d.sdk.exefsSdk), ci.firmware,
@@ -396,17 +569,121 @@ GameDetails Model::loadDetails(const GameRow& row, bool bypassCache) {
 
 PlanView Model::plan(OpKind op, const GameDetails& d, const std::string& modPath, const std::string& sdkPath,
                      bool debugBuild) {
-    // Установке нужна exefs игры; снятию и подмене sdk — нет, но открыть не вредно. Кэш здесь не участвует:
-    // план строится по живым файлам.
-    plat::ExefsMount mount;
-    const bool open = openExefs(d, mount);
-    PlanView v = bridge::makePlan(op, ctxFor(d.row, open), modPath, sdkPath, d.zbicUnpack, debugBuild);
-    mount.close();
-    return v;
+    int launches = -1;
+    const std::vector<uint64_t> targets = planTargets(op, d, launches);
+    if (d.launchesPrograms < 0 && launches >= 0) rememberPrograms(d, launches);
+    if (targets.size() <= 1) {
+        // Одна программа — как раньше.
+        // Установке нужна exefs игры; снятию и подмене sdk — нет, но открыть не вредно. Кэш здесь не участвует:
+        // план строится по живым файлам.
+        plat::ExefsMount mount;
+        const bool open = openExefs(d, mount);
+        PlanView v = bridge::makePlan(op, ctxFor(d.row, open), modPath, sdkPath, d.zbicUnpack, debugBuild);
+        mount.close();
+        return v;
+    }
+    // Игра запускает свои программы (или остались папки подпрограмм): план — на каждую программу по очереди, каждая
+    // в свою atmosphere/contents/<program id>. exefs открывается одна за раз (устройство mkexefs: одно на процесс).
+    bridge::clearPending();
+    PlanView agg;
+    agg.op = op;
+    const bool needsCode = (op == OpKind::Install || op == OpKind::SdkSwap);
+    // sdk для подпрограмм: выбранная; не выбрана, а в основной программе стоит наша подмена — та же sdk (иначе
+    // подпрограмма грузила бы родную sdk — то же зависание).
+    // В папке основной программы — ЧУЖАЯ exefs/sdk (не наша, Р-09): её не трогаем и не копируем; подпрограммам —
+    // только sdk, которую пользователь выбрал сам (индексу 0 она не ставится), иначе без подмены — с предупреждением.
+    const bool foreignMain = d.sdk.swapPresent && !d.sdk.swapOurs;
+    std::string subSdk = sdkPath;
+    if (op == OpKind::Install && sdkPath.empty() && !d.installedSdkSha.empty()) {
+        std::vector<std::pair<std::string, std::string>> found;
+        for (const auto& l : sdkList(false)) found.emplace_back(l.path, l.sha256);
+        subSdk = subprogramSdk("", d.installedSdkSha, found, "", "");
+        if (subSdk.empty()) {
+            bridge::SdkProbe pr;
+            const std::string mainSwap = swapPathFor(d.row.id);
+            if (bridge::identifySdk(mainSwap, pr) && pr.isNnSdk) subSdk = subprogramSdk("", d.installedSdkSha, {}, mainSwap, pr.sha256);
+        }
+        MK_LOG("model: plan %s: subprograms sdk %s", d.row.tid.c_str(), subSdk.empty() ? "-" : subSdk.c_str());
+    }
+    std::set<std::string> seenWarn;   // одинаковое предупреждение — один раз на весь план
+    auto warnSig = [](const Text& t) {
+        std::string s = t.key + "|" + t.fallback;
+        for (const auto& a : t.args) s += "|" + a;
+        return s;
+    };
+    size_t planned = 0, subsPlanned = 0;
+    for (const uint64_t pid : targets) {
+        const bool sub = pid != d.row.id;
+        GameRow r = d.row;
+        r.id = pid;
+        r.tid = plat::paths::tidHex(pid);
+        if (!sub && !needsCode) {
+            // Снятие: в папке самой игры нашего нет — снимаются только папки подпрограмм.
+            const bridge::ReceiptBrief rb = bridge::receiptBrief(r.tid);
+            if (op == OpKind::Uninstall ? !rb.ours : !rb.swap) {
+                agg.items.push_back(PlanItem{textOf("app/programs/plan_skip_main", {r.tid})});
+                continue;
+            }
+        }
+        plat::ExefsMount mount;
+        bool open = false;
+        if (!sub) {
+            open = openExefs(d, mount);
+        } else if (needsCode) {
+            plat::ProgramNca nca;
+            plat::ExefsReport rep;
+            open = plat::findProgramNca(pid, nca) && mount.open(pid, nca, rep);
+        }
+        if (sub && needsCode && !open) {
+            // Код программы не открылся — она «не проверена»: в её папку ничего не пишется.
+            mount.close();
+            agg.warnings.push_back(textOf("app/programs/not_checked", {r.tid}));
+            MK_LOG("model: plan %s: program %s exefs not opened - skipped", d.row.tid.c_str(), r.tid.c_str());
+            continue;
+        }
+        bridge::PlanOpts po;
+        po.append = planned > 0;
+        po.subprogram = sub;
+        po.keepPlan = !(sub && op == OpKind::Install);
+        const std::string mainSdk = (foreignMain && op == OpKind::Install) ? std::string() : sdkPath;
+        PlanView v = bridge::makePlan(op, ctxFor(r, open), sub ? std::string() : modPath, sub ? subSdk : mainSdk,
+                                      sub ? plat::zbicUnpackNeeded(d.zbicNeed) : d.zbicUnpack, debugBuild, po);
+        mount.close();
+        if (!v.ok) {
+            bridge::clearPending();
+            v.error = programText("app/programs/error_in", r.tid, v.error);
+            return v;
+        }
+        const int index = sub ? indexOf(d, pid) : 0;
+        agg.items.push_back(PlanItem{index >= 0 ? textOf("app/programs/plan_header", {r.tid, std::to_string(index)})
+                                                : textOf("app/programs/plan_header_left", {r.tid})});
+        for (auto& it : v.items) agg.items.push_back(std::move(it));
+        for (auto& w : v.warnings) {
+            if (!seenWarn.insert(warnSig(w)).second) continue;
+            agg.warnings.push_back(sub ? programText("app/programs/warn_in", r.tid, w) : std::move(w));
+        }
+        ++planned;
+        if (sub) ++subsPlanned;
+    }
+    if (planned == 0) {
+        bridge::clearPending();
+        agg.error = textOf("app/programs/nothing");
+        return agg;
+    }
+    if (op == OpKind::Install && !modPath.empty() && subsPlanned > 0)
+        agg.warnings.push_back(textOf("app/programs/mod_main_only"));
+    if (op == OpKind::Install && foreignMain && subsPlanned > 0)
+        agg.warnings.push_back(textOf(subSdk.empty() ? "app/programs/foreign_swap_no_sdk" : "app/programs/foreign_swap_chosen"));
+    agg.ok = true;
+    MK_LOG("model: plan %s op=%d programs=%zu", d.row.tid.c_str(), static_cast<int>(op), planned);
+    return agg;
 }
 
 ApplyView Model::apply(const GameDetails& d, const std::function<void(size_t, size_t, const PlanItem&)>& progress) {
     plat::ScopedNoSleep noSleep;  // не уснуть посреди записи 80 МБ
+    const std::vector<uint64_t> programs = bridge::pendingPrograms();
+    if (programs.size() > 1 || (programs.size() == 1 && programs[0] != d.row.id))
+        return applyPrograms(d, programs, progress);
     plat::ExefsMount mount;
     const bool open = openExefs(d, mount);
     bridge::SdkProbe swapped;
@@ -416,25 +693,69 @@ ApplyView Model::apply(const GameDetails& d, const std::function<void(size_t, si
     // только в atmosphere/contents/<TID>, а в кэше игры — сторона игры (exefs по пути program NCA) и стороны sdk по
     // sha256; папки sdk операция не трогает. Раньше здесь кэш игры сбрасывался и sdk пересканировались — вход в ту
     // же игру после операции снова открывал exefs и читал всё (секунды). Квитанция и наше в папке игры — живьём.
-    // Подмена легла: её отпечаток и опознание — сразу в games.json (файл тот же, что в плане, — без чтения целиком).
-    if (swapped.isNso) {
-        mk::Env e = env();
-        const std::string path = swapPathFor(d.row.id);
-        try {
-            const C::FileStamp stamp = C::stamp_file(e, path, plat::fileMtime);
-            std::lock_guard<std::mutex> lock(g_gamesMtx);
-            loadGamesCacheLocked();
-            auto it = g_games.games.find(d.row.tid);
-            if (it != g_games.games.end()) {
-                it->second.swap = C::SwapInfo{stamp, swapped.isNnSdk, swapped.isNnSdk ? swapped.mwVersion : "",
-                                              swapped.sha256};
-                saveGamesCacheLocked();
-            }
-        } catch (const std::exception& ex) {
-            MK_LOG("model: swap stamp %s: %s", path.c_str(), ex.what());   // кэш — только ускорение
+    rememberSwap(d, swapped);
+    return v;
+}
+
+ApplyView Model::applyPrograms(const GameDetails& d, const std::vector<uint64_t>& programs,
+                               const std::function<void(size_t, size_t, const PlanItem&)>& progress) {
+    // По одной программе: открыть её exefs → (план подпрограммы — заново) → запись → закрыть. Ошибка — стоп: записанное
+    // в предыдущие программы остаётся (страница покажет «установлено частично»).
+    ApplyView all;
+    all.logPath = plat::log::currentPath();
+    all.ok = true;
+    const size_t n = programs.size();
+    for (const uint64_t pid : programs)
+        if (mk::program::application_base(pid) != mk::program::application_base(d.row.id)) {
+            // Набор планов не от этой игры (не должно быть) — ничего не пишем.
+            bridge::clearPending();
+            all.ok = false;
+            all.error = textOf("app/error/no_pending_plan");
+            MK_LOG("model: apply %s: pending program %016llX is not of this game", d.row.tid.c_str(),
+                   static_cast<unsigned long long>(pid));
+            return all;
+        }
+    for (size_t k = 0; k < n; ++k) {
+        const uint64_t pid = programs[k];
+        const bool sub = pid != d.row.id;
+        GameRow r = d.row;
+        r.id = pid;
+        r.tid = plat::paths::tidHex(pid);
+        plat::ExefsMount mount;
+        bool open = false;
+        if (!sub) {
+            open = openExefs(d, mount);
+        } else if (bridge::pendingNeedsExefs(pid)) {
+            // Код подпрограммы нужен только плану, который строится заново (установка); снятию и подмене — нет.
+            plat::ProgramNca nca;
+            plat::ExefsReport rep;
+            open = plat::findProgramNca(pid, nca) && mount.open(pid, nca, rep);
+        }
+        auto step = [&](size_t i, size_t t, const PlanItem& it) {
+            if (progress) progress(k * t + i, n * t, it);
+        };
+        bridge::SdkProbe swapped;
+        ApplyView v = bridge::applyPending(ctxFor(r, open), step, &swapped);
+        mount.close();
+        all.done.push_back(textOf("app/programs/apply_header", {r.tid}));
+        for (auto& t : v.done) all.done.push_back(std::move(t));
+        for (auto& t : v.skipped) all.skipped.push_back(sub ? programText("app/programs/warn_in", r.tid, t) : std::move(t));
+        for (auto& t : v.problems)
+            all.problems.push_back(sub ? programText("app/programs/warn_in", r.tid, t) : std::move(t));
+        if (!sub) {
+            all.receiptPath = v.receiptPath;
+            if (v.ok) rememberSwap(d, swapped);
+        }
+        if (!v.ok) {
+            all.ok = false;
+            all.error = programText("app/programs/error_in", r.tid, v.error);
+            bridge::clearPending();   // остальные программы не пишутся
+            MK_LOG("model: apply %s: program %s failed - stop", d.row.tid.c_str(), r.tid.c_str());
+            break;
         }
     }
-    return v;
+    MK_LOG("model: apply %s programs=%zu ok=%d", d.row.tid.c_str(), n, all.ok);
+    return all;
 }
 
 size_t Model::resetCache() {
@@ -465,16 +786,35 @@ LogsView Model::collectLogs(const GameDetails& d) {
     // Паспорт приложения — запасной: модуль кладёт свой (atmosphere/contents/<TID>/nxredirect-passport.txt).
     const std::string passport = plat::passportText(console(), sdkList(false).size(), 0);
     // Журнал чтения кода игры (шаги exefs с кодами) — отдельным файлом; ключей в нём нет.
-    std::string journal = plat::exefsJournalFor(d.programId ? d.programId : d.row.id);
+    // Страница из кэша — только журнал этой программы: запасной «журнал последней попытки» был бы чужой игры.
+    std::string journal = plat::exefsJournalFor(d.programId ? d.programId : d.row.id, d.checkFromCache);
+    // Выбор программы (id_offset, сверка program id) — первой строкой, если exefs не открывалась (отказ сверки,
+    // program NCA не найдена): иначе он уже в журнале попытки (platform/exefs jBegin).
     // Страница показана из кэша проверки игры — exefs в этот раз не открывалась, шагов чтения нет.
+    // Проверка — ДО записки выбора: та есть у каждой игры после списка, и пояснение про кэш иначе не выводилось
+    // бы никогда (замечание независимой проверки 29.11.2026).
     if (journal.empty() && d.checkFromCache)
         journal = "exefs was not opened this time: the game check was shown from the cache (" +
                   plat::paths::kGameCheckCacheDir + d.row.tid + ".json); via=" + plat::exefsViaName(d.exefs.via) + "\n";
+    const std::string select = plat::programSelectNote(d.row.id);
+    if (!select.empty() && journal.find(select) == std::string::npos) journal = select + "\n" + journal;
+    // Другие программы игры: их выбор и шаги чтения (страница их читала для прогноза или план — для записи).
+    for (const auto& l : d.programs) {
+        if (l.id == d.row.id) continue;
+        std::string part = plat::exefsJournalFor(l.id, true);
+        const std::string sel = plat::programSelectNote(l.id);
+        if (!sel.empty() && part.find(sel) == std::string::npos) part = sel + "\n" + part;
+        if (part.empty()) part = "not read this time\n";
+        journal += "\n--- program " + l.tid + " (index " + std::to_string(l.index) + ")\n" + part;
+    }
     std::vector<std::pair<std::string, std::string>> texts;
     texts.emplace_back("exefs-read.txt", journal);
     // Проверка sdk со страницы игры, со списком «не восполнит» (раньше — только в выключенный журнал приложения).
     texts.emplace_back("sdk-check.txt", sdkCheckText(d.fixes));
-    LogsView v = bridge::collectLogs(ctxFor(d.row, false), d.row.name, passport, true, texts);
+    std::vector<std::string> others;   // другие программы игры — их отчёты и квитанции в ту же сборку
+    for (const auto& l : d.programs)
+        if (l.id != d.row.id) others.push_back(l.tid);
+    LogsView v = bridge::collectLogs(ctxFor(d.row, false), d.row.name, passport, true, texts, others);
     MK_LOG("model: logs %s ok=%d files=%zu zip=%s", d.row.tid.c_str(), v.ok, v.files, v.zip.c_str());
     return v;
 }

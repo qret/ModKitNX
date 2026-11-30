@@ -17,7 +17,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$HERE/../src"
 WORK="${NXR_WATCHTEST_DIR:-/tmp/nxredirect-watchtest}"
 
-BREAKS="ring-no-claim ring-no-index-check hang-zero sample-no-reset walk-no-bounds handle-pseudo first-no-ready copy-head format-old threads-no-dedupe hang-no-close snap-always snap-no-throttle npdm-no-acid npdm-no-bounds skip-all"
+BREAKS="ring-no-claim ring-no-index-check hang-zero sample-no-reset walk-no-bounds handle-pseudo first-no-ready copy-head format-old threads-no-dedupe hang-no-close snap-always snap-no-throttle npdm-no-acid npdm-no-bounds sig-ignored still-zero buildid-only-20 svc-no-pc4 wait-no-lr wait-mem-unchecked dump-all-threads dump-unchecked exec-no-short skip-all"
 
 prepare() {
     d="$1"
@@ -49,7 +49,35 @@ apply_break() {
             brk "$h" 's/    constexpr std::uint64_t HangTicks = 10 \* TickHz;/    constexpr std::uint64_t HangTicks = 0;/' "HangTicks = 0;" ;;
         sample-no-reset)
             # Смена PC/LR не сбрасывает «стоит»: идущий поток считался бы зависшим.
-            brk "$h" 's/        if (!t.have || t.pc != pc || t.lr != lr) {/        if (!t.have) {/' "        if (!t.have) {" ;;
+            brk "$h" 's/        if (!t.have || t.pc != pc || t.lr != lr || t.sig != sig) {/        if (!t.have) {/' "        if (!t.have) {" ;;
+        sig-ignored)
+            # Сигнатура без кадров (только PC и LR, как до 29.11.2026): поток, который между
+            # ожиданиями в общей обёртке работал, выглядит стоящим — ложное начало зависания.
+            brk "$h" 's/        if (!t.have || t.pc != pc || t.lr != lr || t.sig != sig) {/        if (!t.have || t.pc != pc || t.lr != lr) {/' "t.lr != lr) {" ;;
+        still-zero)
+            # Одна выборка печатается как «стоит 0.000 с»: не отличить от «сдвинулся».
+            brk "$h" 's/        if (!t.have || t.samples < 2) {/        if (!t.have) {/' "        if (!t.have) {" ;;
+        buildid-only-20)
+            # build-id только 20 байт (прежний поиск): у main Unity-игр (16 байт) — «?».
+            brk "$h" 's/                if (d >= 1 \&\& d <= 0x20 \&\& d <= n - i - 16) {/                if (d == 0x14 \&\& d <= n - i - 16) {/' "if (d == 0x14 &&" ;;
+        svc-no-pc4)
+            # svc ищется только по PC: поток, у которого PC за svc, — «не на svc».
+            brk "$h" 's/        if (pc >= 4 \&\& read(pc - 4, \&insn) \&\& IsSvcInsn(insn, \&imm)) {/        if (false) {/' "        if (false) {" ;;
+        wait-no-lr)
+            # Без аргументов svc группа не сверяет место вызова: разные объекты — в одну группу.
+            brk "$h" 's/               (p.args || p.lr == q.lr);/               true;/' "               true;" ;;
+        wait-mem-unchecked)
+            # Память у ключа читается без проверки доступности: на консоли — падение игры.
+            brk "$h" 's/            w.memOk\[k\] = want\[k\] != 0 \&\& w.memAt\[k\] != 0 \&\& readable(w.memAt\[k\], 16);/            w.memOk[k] = want[k] != 0 \&\& w.memAt[k] != 0;/' "w.memAt[k] != 0;" ;;
+        dump-all-threads)
+            # Регистры и память печатаются у всех потоков, а не у главного и его группы: объём и паузы.
+            brk "$h" 's/                if (i != 0 \&\& (g0 == 0 || wg.group\[i\] != g0)) {/                if (false) { (void)g0;/' "(void)g0;" ;;
+        dump-unchecked)
+            # Память по регистру читается без проверки «данные/куча»: на консоли — чтение чужой памяти.
+            brk "$h" 's/                               isData(r.reg\[k\], static_cast<std::uint64_t>(RegDumpBytes));/                               (true || isData(0, 0));/' "(true || isData(0, 0));" ;;
+        exec-no-short)
+            # Событие ExecuteProgram в кольце печатается как «(пустое событие)»: запуск программы не виден.
+            brk "$h" 's/            case KindExec:/            case 99:/' "            case 99:" ;;
         walk-no-bounds)
             # Обход кадров без границ стека: чтение чужой памяти (на консоли — падение).
             brk "$h" 's/        while (n < max && fp != 0 && (fp & 7) == 0 && fp >= lo && hi >= 16 && fp <= hi - 16) {/        while (n < max \&\& fp != 0 \&\& (fp \& 7) == 0) { (void)lo; (void)hi;/' "(void)lo; (void)hi;" ;;

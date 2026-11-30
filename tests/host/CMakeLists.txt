@@ -31,7 +31,7 @@ add_library(mkcore STATIC
   ${CORE}/src/core.cpp ${CORE}/src/nso.cpp ${CORE}/src/zbic.cpp ${CORE}/src/zstd_bic_glue.c
   ${CORE}/src/npdm.cpp ${CORE}/src/receipt.cpp ${CORE}/src/plan.cpp ${CORE}/src/mod.cpp
   ${CORE}/src/install.cpp ${CORE}/src/sdk.cpp ${CORE}/src/nacp.cpp ${CORE}/src/logs.cpp ${CORE}/src/sdk_harvest.cpp
-  ${CORE}/src/aes128.cpp ${CORE}/src/nca.cpp ${CORE}/src/cache.cpp ${CORE}/src/forwarder.cpp
+  ${CORE}/src/aes128.cpp ${CORE}/src/nca.cpp ${CORE}/src/cache.cpp ${CORE}/src/forwarder.cpp ${CORE}/src/program.cpp
   ${ZSTD_SRC} ${LZ4}/lz4.c)
 target_include_directories(mkcore PUBLIC ${CORE}/include ${JSON} ${ZSTD} ${LZ4}
                            PRIVATE ${ZSTD}/common ${CORE}/src)
@@ -60,8 +60,21 @@ add_executable(forwarder_tests forwarder_tests.cpp)
 target_link_libraries(forwarder_tests PRIVATE mkcore)
 target_compile_options(forwarder_tests PRIVATE -Wall -Wextra)
 
+# Выбор программы игры (mk::program): id_offset, вызов ncm, сверка program id (мультипрограммные игры).
+add_executable(program_tests program_tests.cpp)
+target_link_libraries(program_tests PRIVATE mkcore)
+target_compile_options(program_tests PRIVATE -Wall -Wextra)
+
+# Игры из нескольких программ (подмена на каждую программу, снятие по папкам программ) и «золотой план»
+# однопрограммной игры (план побайтно прежний) — синтетические exefs, без файлов игр.
+add_executable(multiprogram_tests multiprogram_tests.cpp)
+target_link_libraries(multiprogram_tests PRIVATE mkhost)
+target_compile_options(multiprogram_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
 enable_testing()
 add_test(NAME unit COMMAND unit_tests)
+add_test(NAME program COMMAND program_tests)
+add_test(NAME multiprogram COMMAND multiprogram_tests)
 add_test(NAME nca COMMAND nca_tests)
 add_test(NAME forwarder COMMAND forwarder_tests)
 

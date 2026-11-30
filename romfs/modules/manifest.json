@@ -4,7 +4,7 @@
     "source_url":  "https://github.com/qret/ModKitNX/tree/main/nxredirect",
     "source_path":  "nxredirect/",
     "pipeline_version":  "1.1",
-    "collected":  "2026-11-29 20:34",
+    "collected":  "2026-11-29 23:29",
     "modules":  [
                     {
                         "id":  "autofix",
@@ -54,8 +54,8 @@
                     {
                         "id":  "diag",
                         "file":  "diag/subsdk",
-                        "size":  106192,
-                        "sha256":  "3c7e525fc8e6fdce102f5c56457f7daed0c0ac41d181b70b078f17538b9b3569",
+                        "size":  112717,
+                        "sha256":  "6339c7a46aa04e4fa3e976f42a201cdb5dc654b3b0342e53c4a93132500921be",
                         "title":  "диагностический (без автоисправления)",
                         "why":  "пишет отчёт sd:/nxredirect-diag.txt — им разбирают, почему мод не подхватился",
                         "autofix":  false,
@@ -64,13 +64,13 @@
                         "gfx":  false,
                         "nvrm":  false,
                         "expect":  "none",
-                        "built":  "2026-11-29 20:34"
+                        "built":  "2026-11-29 23:29"
                     },
                     {
                         "id":  "diag-gfx",
                         "file":  "diag-gfx/subsdk",
-                        "size":  101368,
-                        "sha256":  "0b5afbc3741841fab6149008d2d6db03f1090152bd85d75eb6060e2696af9269",
+                        "size":  109044,
+                        "sha256":  "ea357deeee8355f1b1f0066e3e00d2f7a904400f2ff6cb569b9891565ca34d62",
                         "title":  "диагностический + разбор картинки (без автоисправления)",
                         "why":  "то же плюс отчёт sd:/nxredirect-gfx.txt — им разбирают чёрный экран",
                         "autofix":  false,
@@ -79,7 +79,7 @@
                         "gfx":  true,
                         "nvrm":  false,
                         "expect":  "none",
-                        "built":  "2026-11-29 20:34"
+                        "built":  "2026-11-29 23:29"
                     },
                     {
                         "id":  "plain-gfx",
@@ -99,8 +99,8 @@
                     {
                         "id":  "autofix-diag",
                         "file":  "autofix-diag/subsdk",
-                        "size":  117279,
-                        "sha256":  "5da507b6bf2133bbcb2387092e43f083f4c19fca65b9b0fd28977042ddf3160d",
+                        "size":  124150,
+                        "sha256":  "e38b7fe191e801401b5c9235d40873cf5d1ce7d04dca5d175a7c482d9f82b3cc",
                         "title":  "отладочный (с автоисправлением)",
                         "why":  "пишет отчёт sd:/nxredirect-diag.txt — им разбирают, почему мод не работает; с автоисправлением игра доходит до отчёта и на консоли с подменённой библиотекой",
                         "autofix":  true,
@@ -109,13 +109,13 @@
                         "gfx":  false,
                         "nvrm":  true,
                         "expect":  "both",
-                        "built":  "2026-11-29 20:34"
+                        "built":  "2026-11-29 23:29"
                     },
                     {
                         "id":  "autofix-diag-gfx",
                         "file":  "autofix-diag-gfx/subsdk",
-                        "size":  123917,
-                        "sha256":  "7d5836b7719284272d5d1494421309f87e911ba0c881a191a603f85cb87ef66e",
+                        "size":  135210,
+                        "sha256":  "cdf37e9189d46a7919eb9ed0163fb1deb887ea25118fb95935897534ebc28c1b",
                         "title":  "отладочный + разбор картинки (с автоисправлением)",
                         "why":  "то же плюс отчёт sd:/nxredirect-gfx.txt — им разбирают чёрный экран",
                         "autofix":  true,
@@ -124,13 +124,13 @@
                         "gfx":  true,
                         "nvrm":  true,
                         "expect":  "both",
-                        "built":  "2026-11-29 20:34"
+                        "built":  "2026-11-29 23:29"
                     },
                     {
                         "id":  "autofix-diag-earlyfs",
                         "file":  "autofix-diag-earlyfs/subsdk",
-                        "size":  117720,
-                        "sha256":  "959490242925030f1b178d3934a7d9bca3d7377597566371cb9a6452ffea70a1",
+                        "size":  124749,
+                        "sha256":  "fee3c5d0bd222794cda4b8e54faa0d93dd4e0821ce8f4670d5a8a6fcff55188c",
                         "title":  "отладочный с ранним перехватом (для мода со своим модулем)",
                         "why":  "отладочный с автоисправлением, перехват открытия файлов ставится при загрузке — до кода модуля мода",
                         "autofix":  true,
@@ -139,7 +139,7 @@
                         "gfx":  false,
                         "nvrm":  true,
                         "expect":  "both",
-                        "built":  "2026-11-29 20:34"
+                        "built":  "2026-11-29 23:29"
                     }
                 ]
 }

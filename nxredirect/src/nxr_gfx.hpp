@@ -454,18 +454,18 @@ namespace gfx {
     constexpr int HookMax         = JitSizeBytes / TrampolineBytes;  /* = 40 */
 
     /*
-     * Хуки вне этого файла (src/main.cpp): nnMain, nn::fs::OpenFile и
-     * nn::fs::SetAllocator. Третий добавлен вместе с затвором
-     * файловой системы (src/nxr_fsgate.hpp) — без него игра падала на своём
-     * SetAllocator с Result 0x327602.
-     * Ещё +3: nn::fs::MountRom (без кеша и с кешем) и nn::fs::Unmount —
-     * модуль сам узнаёт имя точки romfs игры (nxr::RomMounts, nxr_path.hpp).
-     * Ещё +1: внутренний поиск символа nn::ro старой sdk (nxr_rofix.hpp, Biped 2).
-     * Ещё +1: nn::os::StartThread — потоки игры для сторожа зависания
-     * (nxr_watch.hpp; только -DNXR_DIAG, но считаем всегда: так проще и с запасом).
+     * Хуки вне этого файла (src/main.cpp): nnMain, nn::fs::OpenFile и nn::fs::SetAllocator (затвор ФС,
+     * src/nxr_fsgate.hpp — без него игра падала на своём SetAllocator с Result 0x327602). Ещё +3: nn::fs::MountRom
+     * (без кеша и с кешем) и nn::fs::Unmount (nxr::RomMounts, nxr_path.hpp); +1: поиск символа nn::ro старой sdk
+     * (nxr_rofix.hpp, Biped 2); +1: nn::os::StartThread (сторож, nxr_watch.hpp; только -DNXR_DIAG, считаем всегда).
+     * В -DNXR_DIAG ещё +1: nn::oe::ExecuteProgram (src/nxr_diag_exec.inc) — 9; иначе 8 (строку «= 8» не сдвигать).
      */
+#ifdef NXR_DIAG
+    constexpr int HooksOutsideGfx = 9;
+#else
+    /* без -DNXR_DIAG: */
     constexpr int HooksOutsideGfx = 8;
-
+#endif
     /* ------------------------------------------------------------------ */
     /* ЦЕЛИ УЗКОЙ ПРОБЫ БЛОКИРОВОК (ШАГ-8)                                */
     /* ------------------------------------------------------------------ */

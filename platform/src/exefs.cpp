@@ -63,6 +63,7 @@ void jBegin(uint64_t programId, const ProgramNca& nca) {
     jf("open program=%016lX HOS=%s found=%d from=%s v%u storage=%d path=%s", programId, hosv, nca.found,
        nca.fromPatch ? "patch" : "base", nca.key.version, static_cast<int>(nca.storage),
        nca.path.empty() ? "-" : nca.path.c_str());
+    if (!nca.selectNote.empty()) jf("%s", nca.selectNote.c_str());   // какая программа выбрана и сверка program id
 }
 
 void jEnd(uint64_t programId) {
@@ -88,10 +89,11 @@ bool mountAndCheck(FsFileSystem& fs, ExefsReport& report) {
 
 }  // namespace
 
-std::string exefsJournalFor(uint64_t programId) {
+std::string exefsJournalFor(uint64_t programId, bool exactOnly) {
     std::lock_guard<std::mutex> lk(g_jmtx);
     auto it = g_journal.find(programId);
     if (it != g_journal.end()) return it->second;
+    if (exactOnly) return std::string();
     it = g_journal.find(g_lastProgram);
     return it != g_journal.end() ? it->second : std::string();
 }
