@@ -29,6 +29,8 @@
  *   nn::ldn::SetProtocol(Protocol)     -> nn::Result (u32) w0          -> w0
  *   NvRmMemQueryHandleParams(u32, void*, void*, u32) -> u32 w0, x1, x2, w3 -> w0
  *   nn::nifm::GetNetworkAccessStatus()  -> 32 бита     (нет)       -> w0
+ *   nn::prepo::PlayReport::~PlayReport() -> void       x0 (this)   -> —
+ *     (прокси — только когда тело в sdk настоящее, scope OWN; иначе своя пустая)
  * Аргументов меньше восьми, плавающих нет, результат — скаляр в x0/w0 (не
  * через x8), значит ни стек, ни x8 в передаче не участвуют; вызываемая функция
  * сохраняет x19..x28 сама. Сверка на ПК: hosttest/run_autofix.py вызывает наш
@@ -240,6 +242,32 @@ std::uint32_t nxr_compat_nifm_access_status() {
         return reinterpret_cast<Fn>(static_cast<std::uintptr_t>(r.target))();
     }
     return 0;   /* как 21.4.2 без службы nifm */
+}
+
+/* --------------------------------------- nn::prepo::PlayReport::~PlayReport() */
+/*
+ * Своя — пустое тело (scope OWN): в 3.8.0…20.5.17 символа нет (деструктор был
+ * тривиальным), и без нас ленивое связывание rtld давало ноль — TotK 1.4.3 на
+ * 19.3.13 падала PC = 0 в потоке PlayReporter; в 20.5.22 D1 и D2 — одна
+ * инструкция `ret`, своя та же. Прокси с тем же x0 (this) — только если в sdk
+ * тело НАСТОЯЩЕЕ (будущая sdk): rtld находит наш subsdk раньше sdk, и без
+ * прокси мы бы заслонили настоящий деструктор. Решение — как у других
+ * исправлений: Resolve (первый вызов считает его обходом памяти через
+ * svcQueryMemory и публикует compare_exchange; дальше — одно чтение слова),
+ * без замков и без ввода-вывода. Объект освобождает сама игра.
+ */
+extern "C" __attribute__((visibility("default"), used, noinline))
+void nxr_compat_prepo_report_dtor(void* self)
+    asm("_ZN2nn5prepo10PlayReportD1Ev");
+
+void nxr_compat_prepo_report_dtor(void* self) {
+    using namespace nxr::autofix;
+    const Resolution r = Resolve(FixPrepoReportDtor);
+    NoteCall(FixPrepoReportDtor);
+    if (r.choice == Choice::Proxy && r.target != 0) {
+        using Fn = void (*)(void*);
+        reinterpret_cast<Fn>(static_cast<std::uintptr_t>(r.target))(self);
+    }
 }
 
 #endif  /* NXR_NO_AUTOFIX */

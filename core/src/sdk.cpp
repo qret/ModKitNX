@@ -54,6 +54,23 @@ bool body_is_stub(const NsoImage& n, uint64_t addr) {
     return is_return_const_stub(rd32(b.data()), rd32(b.data() + 4));
 }
 
+// Тело — одна инструкция `ret` (nxr_autofix.hpp CodeIsBareRet).
+bool body_is_bare_ret(const NsoImage& n, uint64_t addr) {
+    Bytes b = n.mem(addr, 4);
+    return b.size() == 4 && rd32(b.data()) == 0xD65F03C0u;
+}
+
+// Символы записей каталога со scope OWN: у них «заглушка» — ещё и пустое тело (`ret`), как в модуле (FactsFor).
+const std::set<std::string>& own_scope_symbols() {
+    static const std::set<std::string> s = [] {
+        std::set<std::string> r;
+        for (const auto& c : autofix_catalog())
+            if (c.scope == "OWN") r.insert(c.symbol);
+        return r;
+    }();
+    return s;
+}
+
 // Импорты модуля игры в общую таблицу (слабый — только если слабый во всех модулях) и его экспорты.
 void add_module_symbols(const NsoImage& g, const std::string& nm, std::map<std::string, GameImport>& imps,
                         std::set<std::string>& exports) {
@@ -65,11 +82,13 @@ void add_module_symbols(const NsoImage& g, const std::string& nm, std::map<std::
     for (auto& [s, v] : g.exports()) exports.insert(s);
 }
 
-// Экспорты sdk -> тело — заглушка; only — только эти символы (nullptr — все).
+// Экспорты sdk -> тело — заглушка (у символов scope OWN — ещё и пустое тело); only — только эти символы (nullptr — все).
 std::map<std::string, bool> export_stubs(const NsoImage& n, const std::map<std::string, GameImport>* only = nullptr) {
     std::map<std::string, bool> m;
+    const auto& own = own_scope_symbols();
     for (auto& [s, sym] : n.exports())
-        if (!only || only->count(s)) m.emplace(s, body_is_stub(n, sym.value));
+        if (!only || only->count(s))
+            m.emplace(s, body_is_stub(n, sym.value) || (own.count(s) && body_is_bare_ret(n, sym.value)));
     return m;
 }
 
@@ -82,6 +101,11 @@ bool is_zbic_file(IFileSystem& fs, const std::string& p) {
 std::pair<std::string, std::string> decide(const AutofixFix& fix, bool sdk_known, bool defined, bool stub,
                                            const std::optional<Ver3>& sv, const std::optional<Ver3>& gv, bool vulkan) {
     if (!defined) return {"own", sdk_known ? "SdkMissing" : "NoSdkMissing"};
+    // scope OWN — раньше «sdk опознан», как nxr_autofix.hpp Decide: пустое тело в sdk — своя (та же), настоящее — прокси.
+    if (fix.scope == "OWN") {
+        if (stub) return {"own", "OwnEmptyBody"};
+        return {"proxy", sdk_known ? "SdkReal" : "NoSdkDefined"};
+    }
     if (!sdk_known) return {"proxy", "NoSdkDefined"};
     if (fix.kind == "MISSING") return {"proxy", "SdkDefined"};
     if (!stub) return {"proxy", "SdkReal"};
@@ -292,6 +316,22 @@ ForecastGame forecast_game(Env& env, const std::string& exefs, ForecastSdk* own_
             if (cat.count(s)) g.imports[s].push_back(nm);
         add_module_symbols(n, nm, g.all_imports, exports);
     }
+    // rtld игры: его импорты (nn::init::Start, nn::os::detail::UserExceptionHandler) нужны при запуске. Только
+    // импорты — версию, графику, модули и поиск nn::ro он не меняет (sdk_profile и sdk_detect его, как и прежде, не
+    // читают). Слабость — как в импорте; какие из них rtld зовёт без проверки на ноль — kRtldCallsUnchecked (ниже,
+    // sdk_gaps: признак at_start). Не прочитался — прогноз без него, как раньше.
+    const std::string rp = path_join(exefs, "rtld");
+    if (env.fs.is_file(rp)) {
+        try {
+            NsoImage r = load(env, rp);
+            for (auto& [s, info] : r.imports()) {
+                GameImport& gi = g.all_imports[s];
+                if ((info.info >> 4) != 2) gi.weak = false;   // STB_WEAK = 2; слабый — только если слабый везде
+                gi.importers.push_back("rtld");
+            }
+        } catch (const std::exception&) {
+        }
+    }
     for (auto& [s, gi] : g.all_imports)
         if (exports.count(s)) g.module_exports.insert(s);
     // Своя sdk игры — эталон «настоящих» функций для пробелов; не прочиталась — прогноз каталога всё равно считается.
@@ -434,6 +474,15 @@ RoFixForecast forecast_ro_fix(const ForecastGame& game, const ForecastSdk& sdk) 
     return r;
 }
 
+// Импорты rtld, которые он зовёт при запуске БЕЗ проверки на ноль: нет символа в sdk — игра не запустится (PC = 0 в
+// rtld), хотя импорт слабый. Источник — разбор rtld TotK 1.4.3 (BuildId 263C3426…): rtld+0x58…0x84 готовит аргументы,
+// rtld+0x88 — bl через PLT в nn::init::Start без проверки на ноль (падение чужого лога на sdk 9.3.1 — rtld+0x88).
+// Обработчик исключений (rtld+0x90…0xac) rtld проверяет cbz — такие слабые импорты как обычные слабые. Одно место списка.
+const std::set<std::string>& rtld_calls_unchecked() {
+    static const std::set<std::string> s = {"_ZN2nn4init5StartEmmPFvvES2_S2_"};
+    return s;
+}
+
 std::vector<SdkGap> sdk_gaps(const std::map<std::string, GameImport>& imports, const std::set<std::string>& game_exports,
                              const std::map<std::string, bool>& old_sdk, const std::map<std::string, bool>& own_sdk) {
     std::map<std::string, const AutofixFix*> known;
@@ -451,6 +500,9 @@ std::vector<SdkGap> sdk_gaps(const std::map<std::string, GameImport>& imports, c
         g.symbol = sym;
         g.weak = gi.weak;
         g.importers = gi.importers;
+        if (rtld_calls_unchecked().count(sym))
+            for (const auto& m : gi.importers)
+                if (m == "rtld" || m.compare(0, 5, "rtld@") == 0) g.at_start = true;
         auto c = known.find(sym);
         if (c != known.end()) g.fix = c->second;
         out.push_back(std::move(g));

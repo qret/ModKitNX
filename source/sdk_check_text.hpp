@@ -57,6 +57,7 @@ inline void appendForecast(std::string& out, const Forecast& v, const char* titl
         out += "    " + g.kind + (g.weak ? " (слабый импорт)" : "") + "  " +
                (g.readable.empty() ? g.symbol : g.readable);
         if (!g.online.empty()) out += "  [онлайн: " + g.online + "]";
+        if (g.atStart) out += "  [зовёт rtld при запуске: без него игра не запустится]";
         out += "\r\n      " + g.symbol + "\r\n      зовут: ";
         std::string who;
         for (const auto& m : g.importers) who += (who.empty() ? "" : ", ") + m;

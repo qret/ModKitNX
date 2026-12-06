@@ -40,6 +40,11 @@ struct ConsoleInfo {
     bool titleMode = false;
     int appletType = -1;
     bool prodKeysPresent = false;
+
+    // SaltyNX (sysmodule 0000000000534C56 — FPSLocker, ReverseNX и т.п.): внедряет saltysd_core в каждую игру до её
+    // кода. Только для разбора логов (в отчёте о падении он виден модулем saltysd_core); не предупреждение.
+    bool saltyNxSysmodule = false;   // atmosphere/contents/0000000000534C56/exefs.nsp
+    bool saltyNxBootFlag = false;    // atmosphere/contents/0000000000534C56/flags/boot2.flag (стартует с системой)
 };
 
 ConsoleInfo queryConsole();  // кэшируется после первого вызова

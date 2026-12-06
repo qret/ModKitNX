@@ -117,7 +117,8 @@
 
 /*
  * Расхождения чужой `sdk`: std::__1::__hash_memory, nn::ldn::SetProtocol,
- * NvRmMemQueryHandleParams, nn::nifm::GetNetworkAccessStatus. Теперь —
+ * NvRmMemQueryHandleParams, nn::nifm::GetNetworkAccessStatus,
+ * nn::prepo::PlayReport::~PlayReport (scope OWN: своя при пустом теле). Теперь —
  * АВТОИСПРАВЛЕНИЕ: все экспорты каталога
  * есть в каждой сборке, но каждый — прокси с запасом: при первом вызове
  * смотрит, что лежит в загруженной `sdk`, и либо зовёт её настоящую функцию

@@ -33,6 +33,9 @@ inline const std::string kSettingsFile = kAppDir + "settings.ini";   // преж
 inline const std::string kConfigFile = kAppDir + "config.json";      // {"language": "uk"} — язык интерфейса
 inline const std::string kConsolePassport = kAppDir + "console-passport.txt";
 inline const std::string kProdKeys = "sdmc:/switch/prod.keys";          // только проверка наличия
+// SaltyNX — только проверка наличия (паспорт консоли)
+inline const std::string kSaltyNxExefs = "sdmc:/atmosphere/contents/0000000000534C56/exefs.nsp";
+inline const std::string kSaltyNxBoot2 = "sdmc:/atmosphere/contents/0000000000534C56/flags/boot2.flag";
 inline const std::string kContentsDir = "sdmc:/atmosphere/contents/";
 inline const std::string kCrashReportsDir = "sdmc:/atmosphere/crash_reports/";   // отчёты Atmosphère о падении
 inline const std::string kRomfsModules = "romfs:/modules/";

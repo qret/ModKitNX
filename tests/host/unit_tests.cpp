@@ -335,11 +335,14 @@ static void test_names_versions() {
     CHECK(hos_version_text(0x58500000) == "22.5.0", "required_system_version 0x58500000 -> 22.5.0");
     CHECK(slot_number("subsdk7") == 7 && slot_number("subsdk") == -1 && slot_number("subsdk10") == -1, "slot_number");
     CHECK(title_dir_of("sdmc:/", "0100abc000000000") == "sdmc:/atmosphere/contents/0100ABC000000000", "title_dir_of");
-    CHECK(autofix_catalog().size() == 4 && autofix_catalog()[2].id == "nvrm_query" && autofix_catalog()[2].kind == "STUB" &&
+    CHECK(autofix_catalog().size() == 5 && autofix_catalog()[2].id == "nvrm_query" && autofix_catalog()[2].kind == "STUB" &&
               autofix_catalog()[2].scope == "NO_VULKAN" && autofix_catalog()[3].id == "nifm_access_status" &&
               autofix_catalog()[3].symbol == "_ZN2nn4nifm22GetNetworkAccessStatusEv" &&
-              autofix_catalog()[3].kind == "MISSING" && autofix_catalog()[3].scope == "ANY",
-          "каталог автоисправления: 4 записи из того же X-макроса");
+              autofix_catalog()[3].kind == "MISSING" && autofix_catalog()[3].scope == "ANY" &&
+              autofix_catalog()[4].id == "prepo_report_dtor" &&
+              autofix_catalog()[4].symbol == "_ZN2nn5prepo10PlayReportD1Ev" &&
+              autofix_catalog()[4].kind == "MISSING" && autofix_catalog()[4].scope == "OWN",
+          "каталог автоисправления: 5 записей из того же X-макроса");
     CHECK(is_return_const_stub(0x52800040, 0xD65F03C0) && !is_return_const_stub(0x52800040, 0xD65F03C1),
           "признак заглушки mov w0,#N; ret");
 }
@@ -435,6 +438,76 @@ static void test_forecast_parts() {
     sg.own_sdk = {{nifm, false}};
     auto gp = sdk_gaps(sg.all_imports, sg.module_exports, s19.exports, sg.own_sdk);
     CHECK(gp.size() == 1 && gp[0].fix && gp[0].fix->id == "nifm_access_status", "пробелы: nifm помечен записью каталога");
+    // TotK 1.4.3 (библиотеки 20.5.22): main зовёт nn::prepo::PlayReport::~PlayReport; в 3.8.0…20.5.17 его нет.
+    // scope OWN: своя на 19.3.13 (символа нет) и на родной 20.5.22 (тело пустое — то же); тело настоящее — прокси.
+    const std::string prepo = "_ZN2nn5prepo10PlayReportD1Ev";
+    ForecastGame totk;
+    totk.version = V{20, 5, 22};
+    totk.imports = {{prepo, {"main"}}};
+    m = forecast_fixes(totk, s19);
+    CHECK(by(m, "prepo_report_dtor").choice == "own" && by(m, "prepo_report_dtor").why == "SdkMissing" &&
+              by(m, "prepo_report_dtor").importers == std::vector<std::string>({"main"}),
+          "прогноз: TotK 1.4.3 на 19.3.13 — деструктор PlayReport своя");
+    ForecastSdk s2022 = s19;
+    s2022.version = V{20, 5, 22};
+    s2022.exports = {{prepo, true}};   // у scope OWN «заглушка» = пустое тело (ret), как в 20.5.22
+    m = forecast_fixes(totk, s2022);
+    CHECK(by(m, "prepo_report_dtor").choice == "own" && by(m, "prepo_report_dtor").why == "OwnEmptyBody",
+          "прогноз: родная 20.5.22 (тело ret) — деструктор своя (OwnEmptyBody), не прокси");
+    s2022.exports = {{prepo, false}};
+    m = forecast_fixes(totk, s2022);
+    CHECK(by(m, "prepo_report_dtor").choice == "proxy" && by(m, "prepo_report_dtor").why == "SdkReal",
+          "прогноз: будущая sdk с настоящим телом деструктора — прокси (SdkReal)");
+    {   // OWN решается раньше «sdk опознан» (одно правило с модулем и stubdiff.py).
+        ForecastSdk unk = s2022;
+        unk.known = false;
+        unk.exports = {{prepo, true}};
+        m = forecast_fixes(totk, unk);
+        CHECK(by(m, "prepo_report_dtor").choice == "own" && by(m, "prepo_report_dtor").why == "OwnEmptyBody",
+              "прогноз: sdk не опознан, тело пустое — своя (OWN раньше «sdk опознан»)");
+        unk.exports = {{prepo, false}};
+        m = forecast_fixes(totk, unk);
+        CHECK(by(m, "prepo_report_dtor").choice == "proxy" && by(m, "prepo_report_dtor").why == "NoSdkDefined",
+              "прогноз: sdk не опознан, тело настоящее — прокси (NoSdkDefined)");
+        unk.exports = {};
+        m = forecast_fixes(totk, unk);
+        CHECK(by(m, "prepo_report_dtor").choice == "own" && by(m, "prepo_report_dtor").why == "NoSdkMissing",
+              "прогноз: sdk не опознан, символа нет — своя (NoSdkMissing)");
+    }
+    ForecastGame tg = totk;
+    tg.all_imports = {{prepo, {false, {"main"}}}};
+    tg.own_sdk = {{prepo, false}};
+    gp = sdk_gaps(tg.all_imports, tg.module_exports, s19.exports, tg.own_sdk);
+    CHECK(gp.size() == 1 && gp[0].fix && gp[0].fix->id == "prepo_report_dtor" && !gp[0].at_start,
+          "пробелы: деструктор PlayReport помечен записью каталога (больше не «не восполнит»)");
+    // Импорт rtld (nn::init::Start с тремя функциями — sdk 10+; в 3.8.0…9.3.1 его нет): пробел «при запуске».
+    const std::string start = "_ZN2nn4init5StartEmmPFvvES2_S2_";
+    ForecastGame rg;
+    rg.all_imports = {{start, {false, {"rtld"}}}};
+    rg.own_sdk = {{start, false}};
+    gp = sdk_gaps(rg.all_imports, rg.module_exports, {}, rg.own_sdk);
+    CHECK(gp.size() == 1 && gp[0].symbol == start && gp[0].kind == "MISSING" && gp[0].at_start && !gp[0].weak &&
+              !gp[0].fix,
+          "пробелы: импорт rtld — «при запуске», слабость как в импорте (сильный), не в каталоге");
+    rg.all_imports = {{start, {true, {"rtld"}}}};
+    gp = sdk_gaps(rg.all_imports, rg.module_exports, {}, rg.own_sdk);
+    CHECK(gp.size() == 1 && gp[0].at_start && gp[0].weak, "пробелы: слабый импорт rtld nn::init::Start — слабый и «при запуске»");
+    {   // Прочий слабый импорт rtld (его rtld проверяет cbz) — обычный слабый, не «при запуске».
+        const std::string ueh = "_ZN2nn2os6detail20UserExceptionHandlerEv";
+        ForecastGame ug;
+        ug.all_imports = {{ueh, {true, {"rtld"}}}};
+        ug.own_sdk = {{ueh, false}};
+        const auto ugp = sdk_gaps(ug.all_imports, ug.module_exports, {}, ug.own_sdk);
+        CHECK(ugp.size() == 1 && !ugp[0].at_start && ugp[0].weak,
+              "пробелы: прочий слабый импорт rtld — как обычный слабый (не «при запуске»)");
+        CHECK(rtld_calls_unchecked() == std::set<std::string>({start}), "список вызовов rtld без проверки — только nn::init::Start");
+    }
+    rg.all_imports = {{start, {false, {"main", "rtld@C001"}}}};
+    gp = sdk_gaps(rg.all_imports, rg.module_exports, {}, rg.own_sdk);
+    CHECK(gp.size() == 1 && gp[0].at_start, "пробелы: импорт rtld другой программы — тоже «при запуске»");
+    rg.all_imports = {{start, {true, {"main"}}}};
+    gp = sdk_gaps(rg.all_imports, rg.module_exports, {}, rg.own_sdk);
+    CHECK(gp.size() == 1 && !gp[0].at_start && gp[0].weak, "пробелы: без rtld — как раньше (слабый, не «при запуске»)");
 }
 
 // Пробелы sdk (sdk_gaps) на синтетике: MISSING, STUB, каталог, закрытые модулями игры, слабые, нет в своей sdk.
@@ -824,6 +897,19 @@ static void test_logs() {
     L::Bundle b2 = L::plan_logs_bundle(env, in, mf);
     L::write_logs_bundle(env, b2);
     CHECK(sfs.is_file(b2.zip) && sfs.is_file(b.zip), "сборка: повторный сбор — новый архив, папка перезаписана");
+    // SaltyNX в отчёте о падении — пометка для разбора (строкой плана, не предупреждением); без него — строки нет.
+    auto saltyLines = [](const L::Bundle& x) {
+        int n = 0;
+        for (size_t i = 0; i < x.lines.size(); ++i) n += x.lines.msg(i).key == "logs/note_saltynx";
+        for (size_t i = 0; i < x.warnings.size(); ++i) n += 100 * (x.warnings.msg(i).key == "logs/note_saltynx");
+        return n;
+    };
+    CHECK(saltyLines(b2) == 0, "сборка: SaltyNX нет в отчёте — пометки нет");
+    crashf("report_without_tid.log", "Atmosphere Crash Report\n    Program ID:                  " +
+                                         std::string("0100217023f6c000") + "\n        Name:                    saltysd_core\n",
+           1700099999);
+    const L::Bundle bs = L::plan_logs_bundle(env, in, mf);
+    CHECK(saltyLines(bs) == 1, "сборка: saltysd_core в отчёте о падении — одна пометка, не предупреждение");
     // журнал чтения exefs (тексты приложения) — отдельным файлом; пустые не кладутся
     L::BundleInput in4 = in;
     in4.app_texts.emplace_back("exefs-read.txt", "exefs: step header ok");
@@ -1182,9 +1268,54 @@ static void test_ro_lookup() {
     put(root + "/exefs/subsdk0", make_nso({}, {}, "game_sub_fn", false));
     put(root + "/sdk19", make_nso(lmsF, fOld, LMS, false));
     put(root + "/sdk20", make_nso(lmsF, fNew, LMS, false));
+    // rtld игры: импорт nn::init::Start (слабый, как в настоящем rtld). Модулем игры он не считается.
+    const std::string start = "_ZN2nn4init5StartEmmPFvvES2_S2_";
+    Bytes rtld = make_nso({}, {}, start, false);
+    rtld[0x100 + 0x19C] = 0x22;   // WEAK FUNC
+    rtld[0x100 + 0x19E] = 0;      // st_shndx = SHN_UNDEF — импорт
+    put(root + "/exefs/rtld", rtld);
     const ForecastGame g = forecast_game(env, root + "/exefs");
     CHECK(g.modules == std::vector<std::string>({"main", "subsdk0"}) && g.gnu_hash_modules == std::vector<std::string>({"main"}),
-          "nn::ro: модули игры прочитаны, DT_GNU_HASH — только у main");
+          "nn::ro: модули игры прочитаны, DT_GNU_HASH — только у main (rtld в модули не входит)");
+    {
+        auto it = g.all_imports.find(start);
+        CHECK(it != g.all_imports.end() && it->second.weak &&
+                  it->second.importers == std::vector<std::string>({"rtld"}),
+              "прогноз: импорт rtld прочитан, импортёр «rtld», слабость как в импорте (слабый)");
+        // Своя sdk игры его даёт, проверяемая — нет: пробел «при запуске».
+        put(root + "/ex2/main", make_nso({}, {}, "game_main_fn", true));
+        put(root + "/ex2/rtld", rtld);
+        put(root + "/ex2/sdk", make_nso({}, {}, start, false));
+        const ForecastGame g2 = forecast_game(env, root + "/ex2");
+        const ForecastSdk old = forecast_sdk(env, root + "/sdk19");
+        auto gp = sdk_gaps(g2.all_imports, g2.module_exports, old.exports, g2.own_sdk);
+        CHECK(g2.own_sdk_ok && gp.size() == 1 && gp[0].symbol == start && gp[0].at_start && gp[0].weak,
+              "прогноз: старая sdk без nn::init::Start (как 9.3.1) — пробел rtld «при запуске»");
+        put(root + "/ex3/main", make_nso({}, {}, "game_main_fn", true));
+        put(root + "/ex3/rtld", Bytes{'n', 'o', 't', ' ', 'n', 's', 'o'});
+        const ForecastGame g3 = forecast_game(env, root + "/ex3");
+        CHECK(g3.modules == std::vector<std::string>({"main"}) && !g3.all_imports.count(start),
+              "прогноз: rtld не разобрался — прогноз без него, как раньше");
+    }
+    {   // Признак «заглушка» по коду: у символа scope OWN — ещё и голый ret; у прочих символов ret заглушкой не считается.
+        const std::string prepo = "_ZN2nn5prepo10PlayReportD1Ev";
+        put(root + "/sdk_ret", make_nso({0xD65F03C0u}, {}, prepo, false));
+        put(root + "/sdk_real", make_nso({0xD10043FFu, 0xD65F03C0u}, {}, prepo, false));   // sub sp; ret — настоящее тело
+        put(root + "/sdk_other_ret", make_nso({0xD65F03C0u}, {}, "_ZN2nn4nifm22GetNetworkAccessStatusEv", false));
+        const ForecastSdk sr = forecast_sdk(env, root + "/sdk_ret"), sre = forecast_sdk(env, root + "/sdk_real"),
+                          so = forecast_sdk(env, root + "/sdk_other_ret");
+        CHECK(sr.exports.at(prepo) && !sre.exports.at(prepo) && !so.exports.at("_ZN2nn4nifm22GetNetworkAccessStatusEv"),
+              "заглушка по коду: OWN с телом ret — да; OWN с настоящим телом — нет; не-OWN с ret — нет (как прежде)");
+        ForecastGame tk;
+        tk.imports = {{prepo, {"main"}}};
+        auto fx = [&](const ForecastSdk& s) {
+            for (auto& f : forecast_fixes(tk, s).fixes)
+                if (f.fix.id == "prepo_report_dtor") return f.choice + "/" + f.why;
+            return std::string();
+        };
+        CHECK(fx(sr) == "own/OwnEmptyBody" && fx(sre) == "proxy/SdkReal",
+              "прогноз по коду sdk: тело ret — своя, настоящее тело — прокси");
+    }
     const ForecastSdk s19 = forecast_sdk(env, root + "/sdk19"), s20 = forecast_sdk(env, root + "/sdk20");
     RoFixForecast r = forecast_ro_fix(g, s19);
     CHECK(s19.ro_lookup == "sysv_only" && r.verdict == "replace_gnu" && r.gnu_modules == std::vector<std::string>({"main"}) &&

@@ -182,6 +182,7 @@
         "put_zip": "Archive (no compression): {0}",
         "no_diag": "There are no debug reports for this game — install it with “Debug build” and start the game.",
         "no_crash": "There is no Atmosphère crash report for this game.",
+        "note_saltynx": "{0}: the saltysd_core module (SaltyNX) was in the game process — for analysis.",
         "no_receipt": "No receipt — our module is not installed for this game."
     }
 }

@@ -40,7 +40,7 @@ inline FixForecastView fixesView(const mk::ForecastGame& game, const mk::Forecas
         for (const auto& g : mk::sdk_gaps(game.all_imports, game.module_exports, sdk.exports, game.own_sdk)) {
             if (g.fix) continue;
             v.gaps.push_back(GapLine{g.symbol, g.kind, g.weak, g.importers, readableSymbol(g.symbol),
-                                     onlineServiceOfSymbol(g.symbol)});
+                                     onlineServiceOfSymbol(g.symbol), g.at_start});
         }
     return v;
 }

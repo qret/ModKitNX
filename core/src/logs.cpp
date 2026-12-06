@@ -230,6 +230,11 @@ Bundle plan_logs_bundle(Env& env, const BundleInput& in, const MtimeFn& mtime) {
         }
     }
     if (!last && !other_crash) b.warnings.add("отчёта Atmosphère о падении этой игры нет", "logs/no_crash");
+    // Пометка для разбора (не причина и не предупреждение): в процессе игры был SaltyNX (FPSLocker, ReverseNX…) — его
+    // saltysd_core внедряется до кода игры и виден в списке модулей отчёта (TotK, 06.12.2026).
+    for (const auto& it : b.items)
+        if (it.what == "crash" && read_text(env.fs, it.src, 1 << 20).find("saltysd_core") != std::string::npos)
+            b.lines.add(it.name + ": в процессе игры есть saltysd_core (SaltyNX)", "logs/note_saltynx", {it.name});
     // паспорта: приложения (прошивка, Atmosphère, emuMMC, ключи — из процесса игры их не прочесть) и модуля
     // (что загружено в процессе игры: sdk, исправления). Нужны ОБА: раньше паспорт модуля заменял паспорт
     // приложения под тем же именем, и прошивка с Atmosphère пропадали из логов (Biped 2, 11.11.2026).

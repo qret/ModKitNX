@@ -61,7 +61,7 @@ namespace nxr::autofix {
 /* ------------------------------------------------------------------ каталог */
 
 enum class Kind : int { MISSING = 1, STUB = 2 };
-enum class Scope : int { ANY = 1, NO_VULKAN = 2 };
+enum class Scope : int { ANY = 1, NO_VULKAN = 2, OWN = 3 };
 
 struct FixInfo {
     const char* id;
@@ -79,16 +79,20 @@ inline constexpr FixInfo Catalog[] = {
 inline constexpr int FixCount = static_cast<int>(sizeof(Catalog) / sizeof(Catalog[0]));
 
 /* Индексы — в порядке каталога; совпадение имён проверяется при компиляции. */
-enum FixIndex : int { FixHashMemory = 0, FixLdnSetProtocol = 1, FixNvrmQuery = 2, FixNifmAccessStatus = 3 };
+enum FixIndex : int {
+    FixHashMemory = 0, FixLdnSetProtocol = 1, FixNvrmQuery = 2, FixNifmAccessStatus = 3, FixPrepoReportDtor = 4
+};
 
 constexpr bool StrEq(const char* a, const char* b) {
     return *a == *b && (*a == '\0' || StrEq(a + 1, b + 1));
 }
-static_assert(FixCount == 4, "каталог изменился — обнови FixIndex и экспорты");
+static_assert(FixCount == 5, "каталог изменился — обнови FixIndex и экспорты");
 static_assert(StrEq(Catalog[FixHashMemory].symbol, "_ZNSt3__113__hash_memoryEPKvm"), "порядок каталога");
 static_assert(StrEq(Catalog[FixLdnSetProtocol].symbol, "_ZN2nn3ldn11SetProtocolENS0_8ProtocolE"), "порядок каталога");
 static_assert(StrEq(Catalog[FixNvrmQuery].symbol, "NvRmMemQueryHandleParams"), "порядок каталога");
 static_assert(StrEq(Catalog[FixNifmAccessStatus].symbol, "_ZN2nn4nifm22GetNetworkAccessStatusEv"), "порядок каталога");
+static_assert(StrEq(Catalog[FixPrepoReportDtor].symbol, "_ZN2nn5prepo10PlayReportD1Ev"), "порядок каталога");
+static_assert(Catalog[FixPrepoReportDtor].scope == Scope::OWN, "деструктор PlayReport — своя при пустом теле sdk");
 
 /* Имена, по которым модуль опознаёт окружение. */
 inline constexpr char SdkModuleName[]  = "nnSdk";
@@ -112,6 +116,7 @@ enum class Why : std::uint8_t {
     NoSdkMissing   = 8,   /* sdk не опознан, определения нет нигде         -> своя   */
     NoSdkDefined   = 9,   /* sdk не опознан, определение у другого модуля  -> прокси */
     TargetTooFar   = 10,  /* адрес цели не упаковывается (не бывает на Switch) -> своя */
+    OwnEmptyBody   = 11,  /* scope OWN: в sdk символ есть, тело пустое (ret) -> своя (то же) */
 };
 
 struct Resolution {
@@ -124,7 +129,8 @@ struct Resolution {
 struct FixFacts {
     bool          sdkKnown  = false;  /* ровно один модуль «nnSdk», не наш         */
     std::uint64_t def       = 0;      /* определение символа (в sdk или «без нас») */
-    bool          defIsStub = false;  /* тело def — «вернуть константу»            */
+    bool          defIsStub = false;  /* тело def — «вернуть константу»; у scope OWN
+                                         ещё и голый `ret` (пустое тело)            */
     std::uint32_t sdkVer    = 0;      /* версия sdk (EncodeVersion), 0 — не прочли */
     std::uint32_t gameVer   = 0;      /* наибольшая версия библиотек игры, 0 — нет */
     bool          vulkan    = false;  /* есть модуль, определяющий vkCreateInstance */
@@ -136,6 +142,11 @@ struct FixFacts {
  * БЕЗ мода (прокси), а своя включается только там, где без неё заведомо хуже:
  *   - символа нет -> без нас rtld оставил бы ноль и игра упала бы на вызове;
  *   - заглушка в подменённой (старшей игры) sdk, доказанная разбором.
+ * scope OWN решается раньше «sdk опознан» (одно правило с core/src/sdk.cpp
+ * decide и scripts/stubdiff.py decide): символ в sdk есть и тело пустое — своя
+ * (то же тело: деструктор PlayReport — `ret` в 20.5.22); тело настоящее — прокси
+ * (страховка на будущие sdk: rtld находит наш subsdk раньше sdk, и мы бы
+ * заслонили настоящую функцию).
  */
 inline Resolution Decide(const FixInfo& fix, const FixFacts& f) {
     Resolution r {};
@@ -144,8 +155,17 @@ inline Resolution Decide(const FixInfo& fix, const FixFacts& f) {
         r.why = f.sdkKnown ? Why::SdkMissing : Why::NoSdkMissing;
         return r;
     }
+    if (fix.scope == Scope::OWN && f.defIsStub) {
+        r.choice = Choice::Own;
+        r.why = Why::OwnEmptyBody;
+        return r;
+    }
     r.target = f.def;
     r.choice = Choice::Proxy;
+    if (fix.scope == Scope::OWN) {
+        r.why = f.sdkKnown ? Why::SdkReal : Why::NoSdkDefined;
+        return r;
+    }
     if (!f.sdkKnown) {
         r.why = Why::NoSdkDefined;
         return r;
@@ -199,6 +219,7 @@ inline const char* WhyText(Why w) {
         case Why::NoSdkMissing:  return "sdk не опознан, определения нет ни у кого";
         case Why::NoSdkDefined:  return "sdk не опознан — отдаём то, что rtld выбрал бы без нас";
         case Why::TargetTooFar:  return "адрес цели вне упаковки — своя";
+        case Why::OwnEmptyBody:  return "в sdk тело пустое (ret) — своя такая же, проксировать нечего";
     }
     return "?";
 }
@@ -619,12 +640,22 @@ inline bool CodeIsStub(Query& q, std::uint64_t addr) {
     return IsReturnConstStub(code[0], code[1]);
 }
 
+/* Тело — одна инструкция `ret` (пустая функция: деструктор PlayReport в 20.5.22). */
+template <typename Query>
+inline bool CodeIsBareRet(Query& q, std::uint64_t addr) {
+    if (addr == 0 || (addr & 3) != 0 || ReadableSize(q, addr) < 4) {
+        return false;   /* не прочли — считаем НАСТОЯЩЕЙ: прокси, родное поведение */
+    }
+    return *reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(addr)) == 0xD65F03C0u;
+}
+
 template <typename Query>
 inline FixFacts FactsFor(Query& q, const View& v, int fix) {
     FixFacts f {};
     f.sdkKnown  = v.SdkKnown();
     f.def       = DefinitionFor(q, v, Catalog[fix].symbol);
-    f.defIsStub = CodeIsStub(q, f.def);
+    f.defIsStub = CodeIsStub(q, f.def) ||
+                  (Catalog[fix].scope == Scope::OWN && CodeIsBareRet(q, f.def));
     f.sdkVer    = v.sdkVer;
     f.gameVer   = v.gameVer;
     f.vulkan    = v.vulkan;

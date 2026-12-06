@@ -76,6 +76,9 @@ struct GameImport {
 struct SdkGap {
     std::string symbol, kind;             // kind: MISSING | STUB
     bool weak = false;
+    // Зовёт rtld игры при запуске без проверки на ноль (список — rtld_calls_unchecked: nn::init::Start): без символа
+    // игра не запустится (TotK на sdk 9.3.1: PC = 0 в rtld). Слабость — как в импорте.
+    bool at_start = false;
     std::vector<std::string> importers;
     const AutofixFix* fix = nullptr;      // запись каталога; nullptr — модуль эту функцию восполнять не умеет
 };
@@ -83,6 +86,8 @@ struct SdkGap {
 // (закрывают импорт, sdk для него не нужна); old_sdk и own_sdk — символ -> тело — заглушка, для проверяемой sdk и
 // своей sdk игры (достаточно нужных игре символов). Символ, которого нет и в своей sdk игры, пропускается (его даёт
 // не sdk). Порядок — по имени символа. Ей пользуются и sdk_detect, и экран игры.
+// Импорты rtld, которые он зовёт без проверки на ноль (одно место списка, «почему» — в sdk.cpp).
+const std::set<std::string>& rtld_calls_unchecked();
 std::vector<SdkGap> sdk_gaps(const std::map<std::string, GameImport>& imports, const std::set<std::string>& game_exports,
                              const std::map<std::string, bool>& old_sdk, const std::map<std::string, bool>& own_sdk);
 
@@ -97,7 +102,8 @@ struct ForecastGame {
     // символ каталога -> модули игры, которые его импортируют (только символы каталога)
     std::map<std::string, std::vector<std::string>> imports;
     // Для пробелов sdk (sdk_gaps) — модули игры читаются один раз, здесь же:
-    std::map<std::string, GameImport> all_imports;   // все импорты main/subsdk*
+    // все импорты main/subsdk* и rtld (импортёр «rtld»; слабость — как в импорте)
+    std::map<std::string, GameImport> all_imports;
     std::set<std::string> module_exports;            // экспорты модулей игры, которые игра же и импортирует
     std::vector<std::string> modules;                // прочитанные модули игры (main, subsdk0…)
     std::vector<std::string> gnu_hash_modules;       // из них с DT_GNU_HASH в .dynamic (для поиска nn::ro)

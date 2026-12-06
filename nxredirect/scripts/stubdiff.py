@@ -153,6 +153,17 @@ def body_is_stub(n, addr):
     return is_return_const_stub(i0, i1)
 
 
+def body_is_bare_ret(n, addr):
+    """Тело — одна инструкция ret (nxr::autofix::CodeIsBareRet)."""
+    b = n.mem(addr, 4)
+    return len(b) == 4 and struct.unpack("<I", b)[0] == 0xD65F03C0
+
+
+def export_is_stub(n, addr, fix):
+    """Признак «заглушка» для решения: у записи scope OWN — ещё и пустое тело (как FactsFor в модуле)."""
+    return body_is_stub(n, addr) or (fix is not None and fix["scope"] == "OWN" and body_is_bare_ret(n, addr))
+
+
 def is_zbic(path):
     try:
         raw = Path(path).read_bytes()[:0x10]
@@ -198,7 +209,7 @@ def detect(old_sdk, new_sdk, exefs, catalog=None):
             continue                      # нет и в новой: не дело sdk (например, WEAK ZSTD_trace_*)
         if o is None:
             kind = "MISSING"
-        elif body_is_stub(old, o[0]) and not body_is_stub(new, nw[0]):
+        elif export_is_stub(old, o[0], known.get(sym)) and not export_is_stub(new, nw[0], known.get(sym)):
             kind = "STUB"
         else:
             continue
@@ -223,6 +234,10 @@ def decide(fix, sdk_known, defined, def_is_stub, sdk_ver, game_ver, vulkan):
     """Зеркало nxr::autofix::Decide (src/nxr_autofix.hpp). (choice, why)."""
     if not defined:
         return ("own", "SdkMissing" if sdk_known else "NoSdkMissing")
+    if fix["scope"] == "OWN":   # раньше «sdk опознан»: пустое тело — своя (та же), настоящее — прокси
+        if def_is_stub:
+            return ("own", "OwnEmptyBody")
+        return ("proxy", "SdkReal" if sdk_known else "NoSdkDefined")
     if not sdk_known:
         return ("proxy", "NoSdkDefined")
     if fix["kind"] == "MISSING":
@@ -255,7 +270,7 @@ def forecast(console_sdk, exefs, catalog=None):
     res = {}
     for fix in catalog:
         d = ex.get(fix["symbol"])
-        stub = bool(d) and body_is_stub(sdk, d[0])
+        stub = bool(d) and export_is_stub(sdk, d[0], fix)
         choice, why = decide(fix, sdk_known, bool(d), stub, sdk_ver, game_ver, vulkan)
         res[fix["id"]] = {"choice": choice, "why": why, "symbol": fix["symbol"],
                           "sdk_has": bool(d), "sdk_stub": stub}

@@ -96,6 +96,15 @@ target_include_directories(game_actions_tests PRIVATE ${REPO}/source)
 target_compile_options(game_actions_tests PRIVATE -Wall -Wextra)
 add_test(NAME game_actions COMMAND game_actions_tests)
 
+# Сторож решения Р-44 (оператор 06.12.2026): пробелы sdk на странице игры — жёлтые, без красного и без подтверждения
+# (tools/gaps_guard.py, с приманками). Нет Python — тест красный, а не пропущен: сторож обязан работать.
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME gaps_guard COMMAND Python3::Interpreter -I ${REPO}/tools/gaps_guard.py --self-test)
+else()
+  add_test(NAME gaps_guard COMMAND ${CMAKE_COMMAND} -E false)
+endif()
+
 # Читаемые имена функций sdk и онлайн-службы (source/symbol_names.hpp) — чистые функции.
 add_executable(symbol_names_tests symbol_names_tests.cpp)
 target_include_directories(symbol_names_tests PRIVATE ${REPO}/source)

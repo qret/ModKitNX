@@ -570,7 +570,8 @@ void GameActivity::refreshFixes() {
 
     // Человеческие названия и пояснения — только для записей, известных этой версии; новая запись каталога
     // показывается своим id, пока к ней не добавят строки.
-    static const char* kNamed[] = {"hash_memory", "ldn_set_protocol", "nvrm_query", "nifm_access_status"};
+    static const char* kNamed[] = {"hash_memory", "ldn_set_protocol", "nvrm_query", "nifm_access_status",
+                                   "prepo_report_dtor"};
     auto nameOf = [](const std::string& id) {
         for (const char* n : kNamed)
             if (id == n) return tr("fixes/name_" + id);
@@ -589,7 +590,9 @@ void GameActivity::refreshFixes() {
             continue;
         }
         ++needed;
-        if (l.choice == "own") {
+        // OwnEmptyBody — в этой sdk тело пустое, своя та же (деструктор PlayReport в 20.5.22+): для игры ничего не
+        // меняется, поэтому «не вмешивается», а не «исправит».
+        if (l.choice == "own" && l.why != "OwnEmptyBody") {
             own.push_back(i);
         } else {
             pass.push_back(i);
@@ -610,6 +613,7 @@ void GameActivity::refreshFixes() {
             if (l.id == "nvrm_query" && l.why == "StubOlderSdk") note = tr("fixes/note_nvrm_query");
             if (l.id == "ldn_set_protocol") note = tr("fixes/note_ldn_set_protocol");
             if (l.id == "nifm_access_status") note = tr("fixes/note_nifm_access_status");
+            if (l.id == "prepo_report_dtor") note = tr("fixes/note_prepo_report_dtor");
             if (!note.empty()) act += " (" + note + ")";
             addSubLine(sc, nameOf(l.id) + " — " + act, colText(), 19);
         }
@@ -624,7 +628,9 @@ void GameActivity::refreshFixes() {
             const auto& l = f->fixes[i];
             std::string state = tr("fixes/st_proxy");
             NVGcolor color = colText();
-            if (l.why == "StubVulkan") {
+            if (l.why == "OwnEmptyBody") {
+                state = tr("fixes/st_same_as_sdk");
+            } else if (l.why == "StubVulkan") {
                 state = tr("fixes/st_vulkan");
             } else if (l.why == "StubNative") {
                 state = tr("fixes/st_native_stub");
@@ -665,7 +671,7 @@ void GameActivity::refreshFixes() {
         blk.lines = {l.symbol, trf("fixes/tech_import", who.empty() ? "—" : who), trf("fixes/tech_kind", l.kind, l.scope),
                      trf("fixes/tech_choice", l.choice, l.why)};
         if (!l.importers.empty()) {
-            if (l.choice == "own") blk.tone = Tone::Ok;
+            if (l.choice == "own" && l.why != "OwnEmptyBody") blk.tone = Tone::Ok;   // своя = sdk — не «исправит»
             else if (l.why == "StubNoVersion" || l.why == "NoSdkDefined") blk.tone = Tone::Warn;
         }
         tech.blocks.push_back(std::move(blk));
@@ -906,7 +912,7 @@ mk::app::GameActionsInput GameActivity::actionsInput() const {
         if (f.ok) {
             bool work = false;
             for (const auto& l : f.fixes)
-                if (!l.importers.empty() && l.choice == "own") work = true;
+                if (!l.importers.empty() && l.choice == "own" && l.why != "OwnEmptyBody") work = true;
             s.moduleHasWork = work;
             s.sdkGaps = !b.ownSdkOk || !f.gaps.empty();
         }

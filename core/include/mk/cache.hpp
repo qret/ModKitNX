@@ -34,7 +34,7 @@ constexpr size_t kHeadSize = 0x100;                 // сколько байт �
 constexpr uint64_t kMaxFileSize = 16ull << 20;      // больше — не читаем (не наш файл)
 // Поднимает тот, кто меняет логику forecast_game / forecast_sdk / export_stubs / ro_lookup_kind / sdk_gaps:
 // старые записи game/<TID>.json тогда не годятся (тестовые сборки одной APP_VERSION).
-constexpr int kForecastRev = 1;
+constexpr int kForecastRev = 2;   // 2 — импорты rtld в прогнозе (06.12.2026)
 
 // ------------------------------------------------------------ ключи
 // Отпечаток каталога автоисправлений и kForecastRev — 16 hex.

@@ -75,6 +75,9 @@ void fill(ConsoleInfo& c) {
     c.titleMode = isTitleMode();
     c.appletType = appletTypeNumber();
     c.prodKeysPresent = prodKeysPresent();
+    struct stat st;
+    c.saltyNxSysmodule = ::stat(paths::kSaltyNxExefs.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+    c.saltyNxBootFlag = ::stat(paths::kSaltyNxBoot2.c_str(), &st) == 0;
 }
 
 }  // namespace
@@ -124,6 +127,10 @@ std::string passportText(const ConsoleInfo& c, size_t sdkCount, size_t gameCount
     line(std::string("prod.keys на карте: ") + (c.prodKeysPresent ? "есть" : "нет") + " (содержимое не читалось)");
     std::snprintf(buf, sizeof(buf), "найдено sdk: %zu, игр: %zu", sdkCount, gameCount);
     line(buf);
+    line(std::string("SaltyNX (atmosphere/contents/0000000000534C56): ") +
+         (c.saltyNxSysmodule ? (c.saltyNxBootFlag ? "есть, стартует с системой (flags/boot2.flag)"
+                                                  : "есть, без flags/boot2.flag (с системой не стартует)")
+                             : (c.saltyNxBootFlag ? "нет exefs.nsp (есть только flags/boot2.flag)" : "нет")));
     return t;
 }
 

@@ -104,6 +104,7 @@ struct GapLine {
     std::vector<std::string> importers;
     std::string readable;                  // имя для показа (nn::friends::StartFriendInvitation) — symbol_names.hpp
     std::string online;                    // служба онлайн (friends, account…; symbol_names.hpp), пусто — не онлайн
+    bool atStart = false;                  // зовёт rtld при запуске (mk::SdkGap::at_start): без него игра не запустится
 };
 // Поиск символов nn::ro — что сделает модуль (mk::forecast_ro_fix): одна строка в «Технических подробностях» и в
 // sdk-check.txt.

@@ -48,6 +48,7 @@ static void TestDecide() {
     const FixInfo& ldn  = Catalog[FixLdnSetProtocol];
     const FixInfo& nvrm = Catalog[FixNvrmQuery];
     const FixInfo& nifm = Catalog[FixNifmAccessStatus];
+    const FixInfo& prepo = Catalog[FixPrepoReportDtor];
     const std::uint32_t v19 = EncodeVersion(19, 3, 13), v20 = EncodeVersion(20, 5, 17),
                         v22 = EncodeVersion(22, 2, 0), v15 = EncodeVersion(15, 3, 1);
     struct Row {
@@ -94,6 +95,20 @@ static void TestDecide() {
          Choice::Proxy, Why::SdkDefined, "nifm: родная 21.4.2 -> прокси"},
         {&nifm, {true, 0x3fdf90, true, v20, v22, false}, Choice::Proxy, Why::SdkDefined,
          "nifm: MISSING, в sdk даже «вернуть константу» -> прокси (родное)"},
+        {&prepo, {true, 0, false, v19, EncodeVersion(20, 5, 22), false}, Choice::Own, Why::SdkMissing,
+         "prepo: TotK 1.4.3 (20.5.22) на 19.3.13 без символа -> своя (пустое тело)"},
+        {&prepo, {true, 0x4192d8, true, EncodeVersion(20, 5, 22), EncodeVersion(20, 5, 22), false},
+         Choice::Own, Why::OwnEmptyBody, "prepo: родная 20.5.22, тело ret -> своя (тело то же, OWN)"},
+        {&prepo, {true, 0x417e10, true, EncodeVersion(22, 2, 0), EncodeVersion(20, 5, 22), false},
+         Choice::Own, Why::OwnEmptyBody, "prepo: 22.2.0, тело ret -> своя"},
+        {&prepo, {true, 0x4192d8, false, EncodeVersion(23, 0, 0), EncodeVersion(20, 5, 22), false},
+         Choice::Proxy, Why::SdkReal, "prepo: будущая sdk, тело настоящее -> прокси (страховка OWN)"},
+        {&prepo, {false, 0x4192d8, true, 0, 0, false}, Choice::Own, Why::OwnEmptyBody,
+         "prepo: sdk не опознан, тело пустое -> своя (OWN раньше «sdk опознан»)"},
+        {&prepo, {false, 0x4192d8, false, 0, 0, false}, Choice::Proxy, Why::NoSdkDefined,
+         "prepo: sdk не опознан, тело настоящее -> прокси"},
+        {&prepo, {false, 0, false, 0, 0, false}, Choice::Own, Why::NoSdkMissing,
+         "prepo: sdk не опознан и нигде нет -> своя"},
     };
     for (const Row& r : rows) {
         const Resolution got = Decide(*r.fix, r.f);
@@ -277,6 +292,32 @@ static void TestBytes() {
     Expect(PassportPath(out, 20, pre, sizeof(pre) - 1) == 0, "не влез -> нет пути");
 }
 
+/* Признак «пустое тело» по памяти процесса (FactsFor у scope OWN): подставной запрос памяти над буфером. */
+static void TestBareRet() {
+    alignas(8) static std::uint32_t ret[2] = {0xD65F03C0u, 0};
+    alignas(8) static std::uint32_t real[2] = {0xD10043FFu, 0xD65F03C0u};
+    alignas(8) static std::uint32_t konst[2] = {0x52800040u, 0xD65F03C0u};
+    auto region = [](const std::uint32_t* buf) {
+        return [buf](std::uint64_t a, nxr::MemRegion* out) {
+            const auto b = reinterpret_cast<std::uint64_t>(buf);
+            if (a < b || a >= b + 8) return false;
+            out->addr = b;
+            out->size = 8;
+            out->type = nxr::MemTypeCodeStatic;
+            out->perm = nxr::PermRx;
+            return true;
+        };
+    };
+    auto qr = region(ret);
+    auto qe = region(real);
+    auto qk = region(konst);
+    Expect(CodeIsBareRet(qr, reinterpret_cast<std::uint64_t>(ret)), "пустое тело: голый ret — да");
+    Expect(!CodeIsBareRet(qe, reinterpret_cast<std::uint64_t>(real)), "пустое тело: настоящий пролог — нет");
+    Expect(!CodeIsBareRet(qk, reinterpret_cast<std::uint64_t>(konst)), "пустое тело: «вернуть константу» — не голый ret");
+    Expect(!CodeIsStub(qr, reinterpret_cast<std::uint64_t>(ret)), "голый ret — не «вернуть константу» (STUB-записи как прежде)");
+    Expect(!CodeIsBareRet(qr, 0), "пустое тело: адрес 0 — нет");
+}
+
 static void TestPassportText() {
     PassportFacts f {};
     f.titleId = 0x0100217023F6C000ull;
@@ -294,6 +335,7 @@ static void TestPassportText() {
     f.res[FixLdnSetProtocol] = {Choice::Own, Why::SdkMissing, 0};
     f.res[FixNvrmQuery] = {Choice::Own, Why::StubOlderSdk, 0};
     f.res[FixNifmAccessStatus] = {Choice::Own, Why::SdkMissing, 0};
+    f.res[FixPrepoReportDtor] = {Choice::Own, Why::SdkMissing, 0};
     f.roFixText = "СВОЙ — sdk ищет только по DT_HASH: поиск nn::ro подменён (модули из снимка и подгруженные позже)";
     f.roSnapModules = 5;
     f.roSnapGnu = 5;
@@ -307,6 +349,8 @@ static void TestPassportText() {
     Expect(s.find("ДА — sdk старше") != std::string::npos, "паспорт: подмена видна");
     Expect(s.find("nvrm_query: СВОЯ") != std::string::npos, "паспорт: решения по исправлениям");
     Expect(s.find("nifm_access_status: СВОЯ") != std::string::npos, "паспорт: строка nifm (цикл по каталогу)");
+    Expect(s.find("prepo_report_dtor: СВОЯ — в sdk символа нет") != std::string::npos, "паспорт: строка prepo (OWN)");
+    Expect(std::string(WhyText(Why::OwnEmptyBody)).find("тело пустое") != std::string::npos, "паспорт: причина OWN");
     Expect(s.find("\r\n") != std::string::npos, "паспорт: строки CRLF");
     Expect(b.Size() < 0x1000 - 8, "паспорт помещается в буфер");
 }
@@ -319,6 +363,7 @@ int main() {
     TestThreads();
     TestPassportGate();
     TestBytes();
+    TestBareRet();
     TestPassportText();
     const int MinChecks = 40;
     if (g_Checks < MinChecks) {

@@ -19,6 +19,10 @@ svcQueryMemory (svc 0x6) отвечает по этой раскладке. На
   - nn::ldn::SetProtocol: вход в sdk перехватывается, аргумент сверяется;
   - nn::nifm::GetNetworkAccessStatus: вход в sdk перехватывается (ответ-метка),
     своя обязана вернуть 0 и не звать ничего;
+  - nn::prepo::PlayReport::~PlayReport (scope OWN): нет символа или тело
+    sdk пустое (`ret`, 20.5.22…22.2.5) — своя, вызов не уходит в sdk, объект
+    по x0 не тронут; тело sdk настоящее (вход испорчен: ret -> nop) — прокси,
+    вызов приходит в sdk с тем же x0;
   - NvRmMemQueryHandleParams: настоящая 22.2.0 — перехват входа, регистры
     x0..x3 сверяются (соглашение о вызове прокси); заглушка — выполняется как
     есть (ответ 2); своя — зовёт NvRm_MemmgrGetIoctlFile и NvOsDrvIoctl этой
@@ -66,52 +70,62 @@ SYM_HASH = "_ZNSt3__113__hash_memoryEPKvm"
 SYM_LDN = "_ZN2nn3ldn11SetProtocolENS0_8ProtocolE"
 SYM_NVRM = "NvRmMemQueryHandleParams"
 SYM_NIFM = "_ZN2nn4nifm22GetNetworkAccessStatusEv"
+SYM_PREPO = "_ZN2nn5prepo10PlayReportD1Ev"
 SYM_GETFD = "NvRm_MemmgrGetIoctlFile"
 SYM_IOCTL = "NvOsDrvIoctl"
 MARKER = "nxr_autofix_state_v1"
-FIXES = ["hash_memory", "ldn_set_protocol", "nvrm_query", "nifm_access_status"]
+FIXES = ["hash_memory", "ldn_set_protocol", "nvrm_query", "nifm_access_status", "prepo_report_dtor"]
 FIX_SYM = {"hash_memory": SYM_HASH, "ldn_set_protocol": SYM_LDN, "nvrm_query": SYM_NVRM,
-           "nifm_access_status": SYM_NIFM}
+           "nifm_access_status": SYM_NIFM, "prepo_report_dtor": SYM_PREPO}
 
 CHOICE = {0: "unresolved", 1: "own", 2: "proxy"}
 WHY = {0: "None", 1: "SdkMissing", 2: "SdkDefined", 3: "SdkReal", 4: "StubOlderSdk",
        5: "StubNative", 6: "StubVulkan", 7: "StubNoVersion", 8: "NoSdkMissing",
-       9: "NoSdkDefined", 10: "TargetTooFar"}
+       9: "NoSdkDefined", 10: "TargetTooFar", 11: "OwnEmptyBody"}
 
 # (игра, sdk) -> {исправление: (choice, why)}
-# nifm_access_status: символа нет ни в одной sdk 3.8.0…20.5.17 -> своя. Для 22.2.0
-# ожидания нет: символ есть в 21.4.2, но nnSdk 22.2.0 в папке sdk сейчас нет и
-# разбором не проверялся — запись в UNCHECKED, сценарий её не судит.
-UNCHECKED = {"22.2.0": {"nifm_access_status"}}
+# nifm_access_status: символа нет ни в одной sdk 3.8.0…20.5.17 -> своя; в 22.2.0 он есть
+# (настоящая функция) -> прокси. prepo_report_dtor: нет в 3.8.0…20.5.17 -> своя; в 22.2.0
+# тело — один ret (D1 = D2) -> своя, та же (OwnEmptyBody).
+UNCHECKED = {}
 EXPECT = {
     ("WD-patch", "19.3.13"): {"hash_memory": ("own", "SdkMissing"),
                               "ldn_set_protocol": ("own", "SdkMissing"),
                               "nvrm_query": ("own", "StubOlderSdk"),
-                              "nifm_access_status": ("own", "SdkMissing")},
+                              "nifm_access_status": ("own", "SdkMissing"),
+                              "prepo_report_dtor": ("own", "SdkMissing")},
     ("WD-patch", "20.5.17"): {"hash_memory": ("own", "SdkMissing"),
                               "ldn_set_protocol": ("proxy", "SdkDefined"),
                               "nvrm_query": ("own", "StubOlderSdk"),
-                              "nifm_access_status": ("own", "SdkMissing")},
+                              "nifm_access_status": ("own", "SdkMissing"),
+                              "prepo_report_dtor": ("own", "SdkMissing")},
     ("WD-patch", "22.2.0"): {"hash_memory": ("proxy", "SdkDefined"),
                              "ldn_set_protocol": ("proxy", "SdkDefined"),
-                             "nvrm_query": ("proxy", "SdkReal")},
+                             "nvrm_query": ("proxy", "SdkReal"),
+                             "nifm_access_status": ("proxy", "SdkDefined"),
+                             "prepo_report_dtor": ("own", "OwnEmptyBody")},
     ("SIN-patch", "19.3.13"): {"hash_memory": ("own", "SdkMissing"),
                                "ldn_set_protocol": ("own", "SdkMissing"),
                                "nvrm_query": ("proxy", "StubVulkan"),
-                               "nifm_access_status": ("own", "SdkMissing")},
+                               "nifm_access_status": ("own", "SdkMissing"),
+                               "prepo_report_dtor": ("own", "SdkMissing")},
     ("SIN-patch", "20.5.17"): {"hash_memory": ("own", "SdkMissing"),
                                "ldn_set_protocol": ("proxy", "SdkDefined"),
                                "nvrm_query": ("proxy", "StubVulkan"),
-                               "nifm_access_status": ("own", "SdkMissing")},
+                               "nifm_access_status": ("own", "SdkMissing"),
+                               "prepo_report_dtor": ("own", "SdkMissing")},
     ("SIN-patch", "22.2.0"): {"hash_memory": ("proxy", "SdkDefined"),
                               "ldn_set_protocol": ("proxy", "SdkDefined"),
-                              "nvrm_query": ("proxy", "SdkReal")},
+                              "nvrm_query": ("proxy", "SdkReal"),
+                              "nifm_access_status": ("proxy", "SdkDefined"),
+                              "prepo_report_dtor": ("own", "OwnEmptyBody")},
     # Родная старая игра (TotK, библиотеки 15.3.1) на sdk НОВЕЕ себя: заглушка
     # NvRm — её родное поведение, своя включаться НЕ должна.
     ("TOTK-patch", "19.3.13"): {"hash_memory": ("own", "SdkMissing"),
                                 "ldn_set_protocol": ("own", "SdkMissing"),
                                 "nvrm_query": ("proxy", "StubNative"),
-                                "nifm_access_status": ("own", "SdkMissing")},
+                                "nifm_access_status": ("own", "SdkMissing"),
+                                "prepo_report_dtor": ("own", "SdkMissing")},
 }
 
 PAGE = 0x1000
@@ -281,7 +295,7 @@ class Watch:
         self.log = {}
         sdk = proc.mod(sdk_name)
         self.addr = {s: proc.addr_of(sdk_name, s)
-                     for s in (SYM_HASH, SYM_LDN, SYM_NVRM, SYM_NIFM, SYM_GETFD, SYM_IOCTL)}
+                     for s in (SYM_HASH, SYM_LDN, SYM_NVRM, SYM_NIFM, SYM_PREPO, SYM_GETFD, SYM_IOCTL)}
         self.nvrm_is_stub = False
         a = self.addr[SYM_NVRM]
         if a:
@@ -315,6 +329,9 @@ class Watch:
                 ret(SENT_LDN | (x[0] & 0xFFF))
             elif sym == SYM_NIFM:
                 ret(SENT_NIFM)
+            elif sym == SYM_PREPO:
+                self.log[sym] = x[0]
+                ret(x[0])
             elif sym == SYM_NVRM and not self.nvrm_is_stub:
                 self.log[sym] = (x[0] & 0xFFFFFFFF, x[1], x[2], x[3] & 0xFFFFFFFF)
                 ret(SENT_NVRM)
@@ -381,7 +398,7 @@ def run_scenario(module, exefs, sdk_ver, refs, patches=(), twin=False, weak=Fals
     sdk_path = SDK_DIR / SDKS[sdk_ver]
     p = build_proc(module, exefs, sdk_path, patches, twin)
     w = Watch(p)
-    ours = {s: p.addr_of("subsdk9", s) for s in (SYM_HASH, SYM_LDN, SYM_NVRM, SYM_NIFM)}
+    ours = {s: p.addr_of("subsdk9", s) for s in (SYM_HASH, SYM_LDN, SYM_NVRM, SYM_NIFM, SYM_PREPO)}
     if not all(ours.values()) or not p.addr_of("subsdk9", MARKER):
         return ["в модуле нет экспортов автоисправления (сборка без него?)"], 1
 
@@ -416,6 +433,18 @@ def run_scenario(module, exefs, sdk_ver, refs, patches=(), twin=False, weak=Fals
         return bad + ["nifm: вызов упал: %s" % e], checks + 1
     nifm_entered = w.hits.get(SYM_NIFM, 0) > 0
 
+    # --- nn::prepo::PlayReport::~PlayReport (своя — пустое тело; прокси — при настоящем теле в sdk)
+    w.reset()
+    obj = p.data + 0xC00
+    p.uc.mem_write(obj, b"Z" * 0x80)
+    try:
+        p.call(ours[SYM_PREPO], [obj])
+    except Exception as e:
+        return bad + ["prepo: вызов упал: %s" % e], checks + 1
+    prepo_entered = w.hits.get(SYM_PREPO, 0) > 0
+    prepo_arg = w.log.get(SYM_PREPO)
+    prepo_obj_same = bytes(p.uc.mem_read(obj, 0x80)) == b"Z" * 0x80
+
     # --- NvRmMemQueryHandleParams
     w.reset()
     out = p.data + 0x800
@@ -434,6 +463,11 @@ def run_scenario(module, exefs, sdk_ver, refs, patches=(), twin=False, weak=Fals
 
     state = read_state(p)
     exp = expect if expect is not None else EXPECT[(exefs.name, sdk_ver)]
+    checks += 3
+    if not prepo_obj_same:
+        bad.append("prepo: деструктор изменил объект, а тело пустое")
+    if prepo_entered and prepo_arg != obj:
+        bad.append("prepo: прокси передал x0 = %r, а объект %#x" % (prepo_arg, obj))
     for fix in FIXES:
         if fix not in exp:
             continue   # UNCHECKED: ожидания для этой sdk нет
@@ -461,6 +495,7 @@ def run_scenario(module, exefs, sdk_ver, refs, patches=(), twin=False, weak=Fals
     path_check("ldn_set_protocol", ldn_entered, "ldn")
     path_check("nvrm_query", nv_hits.get(SYM_NVRM, 0) > 0, "nvrm")
     path_check("nifm_access_status", nifm_entered, "nifm")
+    path_check("prepo_report_dtor", prepo_entered, "prepo")
 
     if "nifm_access_status" in exp:
         checks += 1
@@ -551,7 +586,8 @@ def main():
                           expect={"hash_memory": ("own", "NoSdkMissing"),
                                   "ldn_set_protocol": ("own", "NoSdkMissing"),
                                   "nvrm_query": ("proxy", "NoSdkDefined"),
-                                  "nifm_access_status": ("own", "NoSdkMissing")}, quiet=True)
+                                  "nifm_access_status": ("own", "NoSdkMissing"),
+                                  "prepo_report_dtor": ("own", "NoSdkMissing")}, quiet=True)
     say("   sdk не опознан (имя «nnSdX»): %s" % ("ЗЕЛЕНО" if not bad else "КРАСНО: " + "; ".join(bad)))
     total_bad += bad
     total_checks += n
@@ -563,8 +599,21 @@ def main():
                           expect={"hash_memory": ("own", "NoSdkMissing"),
                                   "ldn_set_protocol": ("own", "NoSdkMissing"),
                                   "nvrm_query": ("proxy", "NoSdkDefined"),
-                                  "nifm_access_status": ("own", "NoSdkMissing")}, quiet=True)
+                                  "nifm_access_status": ("own", "NoSdkMissing"),
+                                  "prepo_report_dtor": ("own", "NoSdkMissing")}, quiet=True)
     say("   два экземпляра nxredirect: %s" % ("ЗЕЛЕНО" if not bad else "КРАСНО: " + "; ".join(bad)))
+    total_bad += bad
+    total_checks += n
+
+    # Будущая sdk с НАСТОЯЩИМ телом деструктора PlayReport (вход испорчен: ret -> nop): страховка
+    # scope OWN — прокси в sdk с тем же x0, своя не заслоняет настоящую функцию.
+    d1_off = nso_min.NSO(str(SDK_DIR / SDKS["22.2.0"])).exports()[SYM_PREPO][0]
+    exp22 = dict(EXPECT[("WD-patch", "22.2.0")])
+    exp22["prepo_report_dtor"] = ("proxy", "SdkReal")
+    bad, n = run_scenario(Path(args.nso), root / "WD-patch", "22.2.0", refs,
+                          patches=[("sdk", d1_off, struct.pack("<I", 0xD503201F))], expect=exp22, quiet=True)
+    say("   22.2.0 с настоящим телом ~PlayReport: %s" % ("ЗЕЛЕНО (прокси, x0 тот же)" if not bad
+                                                         else "КРАСНО: " + "; ".join(bad)))
     total_bad += bad
     total_checks += n
 
@@ -590,7 +639,10 @@ def self_test(module, root, refs, name_off, noautofix):
     vk_off = find_sym_in_image(root / "SIN-patch" / "subsdk0", b"vkCreateInstance\0")
     ver_off = find_sym_in_image(sdk19, b"NintendoSdk_nnSdk-19_3_13")
     marker_off = find_sym_in_image(module, MARKER.encode() + b"\0")
+    d1_off = nso_min.NSO(str(SDK_DIR / SDKS["22.2.0"])).exports()[SYM_PREPO][0]
     probes = [
+        ("тело ~PlayReport в 22.2.0 настоящее (ret испорчен), а ждём «своя» -> своя заслонила бы его",
+         root / "WD-patch", "22.2.0", [("sdk", d1_off, struct.pack("<I", 0xD503201F))], False),
         ("Vulkan не виден у SiN (имя vkCreateInstance испорчено) -> своя NvRm поменяла бы "
          "работающий путь SiN", root / "SIN-patch", "19.3.13",
          [("subsdk0", vk_off, b"vkCreateInstanX")], False),
@@ -617,7 +669,8 @@ def self_test(module, root, refs, name_off, noautofix):
                 exp = {"hash_memory": ("own", "NoSdkMissing"),
                        "ldn_set_protocol": ("own", "NoSdkMissing"),
                        "nvrm_query": ("proxy", "NoSdkDefined"),
-                                  "nifm_access_status": ("own", "NoSdkMissing")}
+                                  "nifm_access_status": ("own", "NoSdkMissing"),
+                                  "prepo_report_dtor": ("own", "NoSdkMissing")}
             try:
                 real_bad, _ = run_scenario(module, exefs, ver, refs, patches=patches, twin=twin,
                                            expect=exp, quiet=True)

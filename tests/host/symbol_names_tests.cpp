@@ -69,7 +69,7 @@ int main() {
     {
         struct T { std::string key, fallback; bool empty() const { return key.empty() && fallback.empty(); } };
         struct Fx { std::string id, symbol, choice, why; std::vector<std::string> importers; };
-        struct Gp { std::string symbol, kind; bool weak; std::vector<std::string> importers; std::string readable, online; };
+        struct Gp { std::string symbol, kind; bool weak; std::vector<std::string> importers; std::string readable, online; bool atStart = false; };
         struct Ro { std::string verdict; std::vector<std::string> gnuModules; int modules = 0; };
         struct Fc { bool ok; std::string sdkVersion; bool sdkKnown, swapped; std::vector<Fx> fixes; std::vector<Gp> gaps; T error; Ro ro; };
         struct Fb { bool gameOk; std::string gameVersion; bool vulkan, opengl, ownSdkOk; std::string ownSdkError; Fc current; bool currentIsSwap; };
@@ -79,8 +79,9 @@ int main() {
         f.current.sdkKnown = true;
         f.current.swapped = false;
         f.current.gaps.push_back({"_ZN2nn4nifm22GetNetworkAccessStatusEv", "MISSING", false, {"main"},
-                                  "nn::nifm::GetNetworkAccessStatus", ""});
+                                  "nn::nifm::GetNetworkAccessStatus", "", false});
         const std::string t = mk::app::sdkCheckText(f);
+        CHECK(t.find("зовёт rtld") == std::string::npos, "sdk-check: пробел не из rtld — без пометки");
         CHECK(t.find("не восполнит — 1") != std::string::npos, "sdk-check: число пробелов");
         CHECK(t.find("nn::nifm::GetNetworkAccessStatus") != std::string::npos &&
                   t.find("_ZN2nn4nifm22GetNetworkAccessStatusEv") != std::string::npos,
@@ -89,6 +90,12 @@ int main() {
         CHECK(t.find("библиотеки SDK игры: не прочитаны") != std::string::npos, "sdk-check: версия не прочитана — так и пишется");
         CHECK(t.find("подменённая на карте") != std::string::npos, "sdk-check: sdk сейчас — подменённая");
         CHECK(t.find("поиск символов nn::ro") == std::string::npos, "sdk-check: строки nn::ro нет, пока не считалась");
+        // Пробел, который зовёт rtld при запуске (TotK на sdk 9.3.1): пометка — только здесь, в sdk-check.txt (Р-44).
+        f.current.gaps.push_back({"_ZN2nn4init5StartEmmPFvvES2_S2_", "MISSING", true, {"rtld"},
+                                  "nn::init::Start", "", true});
+        CHECK(mk::app::sdkCheckText(f).find("nn::init::Start  [зовёт rtld при запуске: без него игра не запустится]") !=
+                  std::string::npos,
+              "sdk-check: пробел rtld — с пометкой");
         f.current.gaps.clear();
         CHECK(mk::app::sdkCheckText(f).find("не восполнит: нет") != std::string::npos, "sdk-check: пробелов нет");
         // Строка поиска символов nn::ro (та же, что в «Технических подробностях»).

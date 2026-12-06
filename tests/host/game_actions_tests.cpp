@@ -327,6 +327,54 @@ int main() {
         CHECK(mk::app::programTargets(A, p, false, true, 1, subs) == std::vector<uint64_t>({A, A + 5}),
               "снятие подмены — только папки с нашей подменой");
     }
+    {   // Р-44 (оператор 06.12.2026): пробелы sdk («не восполнит», в том числе сильные и зовущиеся rtld при запуске)
+        // не добавляют шага подтверждения и не меняют кнопки сверх правила Р-40 («Подменить sdk» только без пробелов;
+        // при одних пробелах «Установить» = только подмена, кроме отладочной). Сторож: новое поле во входе или в ответе
+        // (например «подтвердить пробелы» или «пробел rtld») ломает сборку здесь — его надо сверить с Р-44.
+        [[maybe_unused]] auto [i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11, i12, i13, i14, i15, i16, i17, i18, i19] =
+            GameActionsInput{};
+        [[maybe_unused]] auto [o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14] = mk::app::GameActions{};
+        // Перебор всех 2^18 входов (кроме sdkGaps): с пробелами против того же входа без пробелов.
+        int combos = 0, bad = 0;
+        for (unsigned m = 0; m < (1u << 18); ++m) {
+            GameActionsInput s;
+            bool* f[18] = {&s.moduleInstalled, &s.receiptStale, &s.debugInstalled, &s.debugChosen, &s.modChosen,
+                           &s.modDiffers, &s.sdkChosen, &s.sdkDiffers, &s.swapPresent, &s.swapOurs, &s.moduleHasWork,
+                           &s.swapNotNeeded, &s.zbicUnpack, &s.diagReport, &s.crashReport, &s.partialInstall,
+                           &s.othersInstalled, &s.programsNotChecked};
+            for (int k = 0; k < 18; ++k) *f[k] = (m >> k) & 1u;
+            s.sdkGaps = false;
+            const auto b = decideGameActions(s);
+            s.sdkGaps = true;
+            const auto g = decideGameActions(s);
+            GameActionsInput e = s;
+            if (e.programsNotChecked) e.moduleHasWork = true;
+            bool ok = true;
+            ok &= !(b.install && !g.install);   // пробелы не отнимают «Установить»
+            ok &= !g.sdkSwap;                   // Р-40: с пробелами «Подменить sdk» нет
+            ok &= !g.nothingNeeded;             // с пробелами игре что-то нужно
+            ok &= g.installSwapOnly == (g.install && !e.swapPresent && e.sdkDiffers && mk::app::onlySwapToDo(e) &&
+                                        !e.debugChosen);   // Р-40: формула «только подмена»
+            if (!b.nothingNeeded && !b.installModOnly) {   // ветвь обычных кнопок — всё, кроме подмены, как без пробелов
+                ok &= g.install == b.install && g.uninstall == b.uninstall && g.reinstall == b.reinstall &&
+                      g.sdkRemove == b.sdkRemove && g.uninstallSwapOnly == b.uninstallSwapOnly &&
+                      g.diagReport == b.diagReport && g.collectLogs == b.collectLogs &&
+                      g.sdkChoice == b.sdkChoice && g.debugToggle == b.debugToggle;
+            }
+            ++combos;
+            if (!ok && ++bad <= 3) std::fprintf(stderr, "Р-44: вход 0x%05x — пробелы изменили кнопки сверх Р-40\n", m);
+        }
+        CHECK(combos == (1 << 18) && bad == 0, "Р-44: пробелы sdk не меняют кнопки сверх Р-40 (все входы)");
+        // Сильные пробелы, в том числе зовущиеся rtld (без них игра не запустится), для правила кнопок — тот же sdkGaps:
+        // «Установить» есть и выполняется сразу, отдельного шага нет.
+        GameActionsInput s;
+        s.sdkChosen = s.sdkDiffers = true;
+        s.moduleHasWork = true;
+        s.sdkGaps = true;
+        const auto a = decideGameActions(s);
+        CHECK(a.install && a.alsoSwaps && !a.sdkSwap && !a.installSwapOnly,
+              "Р-44: модулю есть работа и пробелы — обычная установка, без шага подтверждения");
+    }
     std::printf("game_actions: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

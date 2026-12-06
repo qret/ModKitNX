@@ -13,7 +13,7 @@ compare_pc.py — сверка ядра ModKitNX (core_cli) с эталонно�
   MK_GAMES      папка с exefs игр: подпапки WD-patch, SIN-patch, TOTK-patch (+ <имя>.cnmt рядом)
   MK_EXTRA      ещё exefs (через ';'), ставятся обычной установкой
   MK_MOD        мод целиком для TOTK-patch (дерево atmosphere/contents/<TID>/…)
-  MK_SDK        папка с nnSdk 19.3.13 / 20.5.17 / 22.2.0 (и прочими библиотеками)
+  MK_SDK        папка с nnSdk (обязательно 19.3.13 / 20.5.17 / 22.2.0; другие версии и библиотеки — можно)
   MK_WORK       рабочая папка (временная, вне репо)
   MK_CLI        путь к core_cli ВНУТРИ WSL (по умолчанию /tmp/mkbuild/core_cli)
   MK_WSL        дистрибутив WSL (по умолчанию Ubuntu)
@@ -71,7 +71,9 @@ def sha(p):
 # каталог модуля после закрытия пополняется. Новая запись допускается ТОЛЬКО отсюда, с причиной:
 #   nifm_access_status — nn::nifm::GetNetworkAccessStatus (Shrek 2 Remastered, SDK 21.4.2: на sdk 19.3.13 падение
 #                        PC = 0, символа нет ни в одной sdk 3.8.0…20.5.17); добавлена 12.11.2026, после закрытия эталона.
-CATALOG_EXTRA_IDS = ("nifm_access_status",)
+#   prepo_report_dtor  — nn::prepo::PlayReport::~PlayReport (TotK 1.4.3, SDK 20.5.22: на sdk 19.3.13 падение PC = 0 в
+#                        потоке PlayReporter; символа нет в 3.8.0…20.5.17; scope OWN: своя при пустом теле sdk, иначе прокси); 06.12.2026.
+CATALOG_EXTRA_IDS = ("nifm_access_status", "prepo_report_dtor")
 
 _FIX_RE = re.compile(rb"^NXR_FIX\((.*?)\)[ \t]*$", re.M | re.S)
 
@@ -325,7 +327,9 @@ def stubdiff_cases(env):
         m = re.search(r"nnSdk-(\d+)_(\d+)_(\d+)", f.name)
         if f.is_file() and m:
             sdks["%s.%s.%s" % m.groups()] = f
-    check(len(sdks) == 3, "найдены три nnSdk для прогноза: " + ", ".join(sorted(sdks)))
+    # Нужны 19.3.13, 20.5.17, 22.2.0 (на них случаи детектора и профиля); остальные nnSdk папки — тоже в прогноз.
+    check({"19.3.13", "20.5.17", "22.2.0"} <= set(sdks),
+          "найдены nnSdk для прогноза (%d; нужны 19.3.13, 20.5.17, 22.2.0): " % len(sdks) + ", ".join(sorted(sdks)))
     for g in ("WD-patch", "SIN-patch", "TOTK-patch"):
         ex = env.games / g
         for v, f in sorted(sdks.items()):
@@ -384,7 +388,18 @@ def sdk_scan_case(env):
     a.mkdir(parents=True)
     b.mkdir(parents=True)
     libs = [f for f in sorted(env.sdk.iterdir()) if f.is_file()]
-    nn = [f for f in libs if "nnSdk" in f.name]
+    # Какие файлы — модуль nnSdk и какой версии, решает эталон (stubdiff: имя модуля и «SDK MW»), не имя файла:
+    # у NintendoSdk_nnSdk-10_4_0 модуль «nnSdkEn» — поиск по содержимому его законно не берёт.
+    sd = load_pipeline_module(env, "stubdiff_scan_ref", "scripts/stubdiff.py")
+    nn, want = [], []
+    for f in libs:
+        if "nnSdk" not in f.name:
+            continue
+        n = sd.NSO(str(f))
+        if sd.module_name(n) == "nnSdk" and sd.mw_version(n):
+            nn.append(f)
+            want.append("%d.%d.%d" % sd.mw_version(n))
+    want.sort()
     for f in libs:
         shutil.copy2(f, a / ("x%08x.bin" % rnd.getrandbits(32)))
     (a / "garbage.dat").write_bytes(bytes(rnd.getrandbits(8) for _ in range(5000)))
@@ -393,7 +408,8 @@ def sdk_scan_case(env):
     (b / "junk").write_bytes(b"\0" * 100)
     rc, j, _ = env.cli_run("sdk-scan", "%s=modkit" % a, "%s=dbi" % (env.run / "sdkscan" / "dbi"))
     vers = sorted(e["version"] for e in (j or []))
-    check(vers == ["19.3.13", "20.5.17", "22.2.0"], "найдено ровно три nnSdk: " + ", ".join(map(str, vers)), str(j)[:600])
+    check(vers == want, "найдены ровно модули nnSdk папки (%d, по эталону): " % len(want) + ", ".join(map(str, vers)),
+          str(j)[:600])
     dup = [e for e in (j or []) if len(e["sources"]) == 2]
     check(len(dup) == 1 and {s["label"] for s in dup[0]["sources"]} == {"modkit", "dbi"},
           "дубль из второй папки посчитан один раз (два источника у одной записи)", str(dup)[:400])

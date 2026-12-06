@@ -8,15 +8,15 @@ Source code of the modules: `nxredirect/` in this repository — https://github.
 
 | variant | file | size | sha256 |
 |---|---|---|---|
-| autofix | autofix/subsdk | 58323 | `a5b18aa009c897d3ce7f7642a5895745ef8703cdb4ae2b98869b59d2179a1419` |
-| autofix-earlyfs | autofix-earlyfs/subsdk | 58906 | `c92daa35a26d3880acd9dcf25509da6fbc247a4eae0e9fc1e7b2ac01d5f9b4cc` |
-| plain | plain/subsdk | 27774 | `87f44195bb18b72f7d816aab1b01ae82594e03112989872e7a4da28e3d1cf1e2` |
-| diag | diag/subsdk | 112717 | `6339c7a46aa04e4fa3e976f42a201cdb5dc654b3b0342e53c4a93132500921be` |
-| diag-gfx | diag-gfx/subsdk | 109044 | `ea357deeee8355f1b1f0066e3e00d2f7a904400f2ff6cb569b9891565ca34d62` |
-| plain-gfx | plain-gfx/subsdk | 91031 | `a62c3973110af94b2487fb28417a4ad5bbac38f4a71f23e0eec355e14181f299` |
-| autofix-diag | autofix-diag/subsdk | 124150 | `e38b7fe191e801401b5c9235d40873cf5d1ce7d04dca5d175a7c482d9f82b3cc` |
-| autofix-diag-gfx | autofix-diag-gfx/subsdk | 135210 | `cdf37e9189d46a7919eb9ed0163fb1deb887ea25118fb95935897534ebc28c1b` |
-| autofix-diag-earlyfs | autofix-diag-earlyfs/subsdk | 124749 | `fee3c5d0bd222794cda4b8e54faa0d93dd4e0821ce8f4670d5a8a6fcff55188c` |
+| autofix | autofix/subsdk | 58858 | `2b6f1adb0fae1ded9a9a9945f8ae8a9efb15f438aef1ed9a2dc020c8e1384613` |
+| autofix-earlyfs | autofix-earlyfs/subsdk | 59476 | `9c2147e334a521761e5144e98f4751f68158d022c79998c1944f2d3fe76066c1` |
+| plain | plain/subsdk | 27774 | `116fcd26fc09b055775e8b858cf9c01f76455738a9995194fbfefc2adfc51f91` |
+| diag | diag/subsdk | 112717 | `1b73af49bd846227eea1c10c5e556e026db2ac5c58a39c6621a137f18fabe834` |
+| diag-gfx | diag-gfx/subsdk | 109029 | `426df6f79328314775b2c1d6a0e2bd7a06858f32cb5ac597dbca1ac8f3ab43cc` |
+| plain-gfx | plain-gfx/subsdk | 91114 | `6e5d56d5fe67eb8cefc5aedf2ef723fa1ed65bf075f445d3b3e9e518abe1b530` |
+| autofix-diag | autofix-diag/subsdk | 124650 | `33ba965d703024b7c5cc3f2f3cfd019c94295ca9947c18170a8ee80f1d1ef4ce` |
+| autofix-diag-gfx | autofix-diag-gfx/subsdk | 136618 | `3edaee60af9d492d9269c7284cd7ec1b77be6b585c5468be6b8c0d5c4c44dad9` |
+| autofix-diag-earlyfs | autofix-diag-earlyfs/subsdk | 126285 | `0a7b367e2663fca95d9acb699bbc4e8a24e6c08211f009c0f1cb2d389ffe54ba` |
 
 Each file can be rebuilt from the sources and compared byte for byte (WSL or Linux with devkitPro):
 `bash nxredirect/build-romfs-modules.sh <build folder> --check romfs/modules`; sizes and sha256 are also in `manifest.json`.
