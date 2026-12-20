@@ -461,7 +461,7 @@ GameDetails Model::loadDetails(const GameRow& row, bool bypassCache) {
     const plat::ConsoleInfo ci = console();
     d.sdk.firmware = ci.firmware.valid ? ci.firmwareDisplay : "";
     d.sdk.atmosphere = ci.amsKnown ? ci.atmosphere.toString() : "";
-    d.zbicNeed = plat::zbicPolicy(ci.firmware, ci.amsKnown, ci.atmosphere);
+    d.zbicNeed = plat::zbicPolicy(ci.amsKnown, ci.atmosphere);
 
     plat::ProgramNca nca;
     plat::NcaHeaderInfo hdr;

@@ -188,12 +188,11 @@ void GameActivity::buildState(brls::Box* parent) {
     }
     card->addView(makeInfoLine(tr("state/code_read"), via, viaColor));
 
-    // ZBIC: снимать или нет — решает правило (прошивка + Atmosphère), вопроса пользователю нет.
+    // ZBIC: снимать или нет — решает правило (версия Atmosphère), вопроса пользователю нет.
     {
         const std::string ams = orUnknown(d_.sdk.atmosphere);
         std::string policy;
         switch (d_.zbicNeed) {
-            case mk::plat::ZbicNeed::NotNeededHos22: policy = tr("state/zbic_not_needed_hos22"); break;
             case mk::plat::ZbicNeed::NotNeededAms112: policy = trf("state/zbic_not_needed_ams", ams); break;
             case mk::plat::ZbicNeed::Needed: policy = trf("state/zbic_will_unpack", ams); break;
             default: policy = tr("state/zbic_will_unpack_unknown"); break;
@@ -919,6 +918,7 @@ mk::app::GameActionsInput GameActivity::actionsInput() const {
     }
     s.swapNotNeeded = d_.sdk.advice.need == SdkNeed::NotNeeded;
     s.zbicUnpack = d_.zbicUnpack && !d_.zbicUnpackedOurs;
+    s.zbicLeft = s.zbicUnpack && d_.exefsOpened && d_.coreOk && d_.zbic;   // только прочитанное, без догадок
     // Сжатие в других программах игры (она их запускает) — тоже работа установки.
     if (!d_.zbicPrograms.empty() && mk::plat::zbicUnpackNeeded(d_.zbicNeed)) s.zbicUnpack = true;
     s.diagReport = reports_.diag;
@@ -1007,6 +1007,7 @@ void GameActivity::refreshActions() {
     actionsBox_->addView(row);
     if (a.reinstall != Reinstall::None) {
         const char* key = a.reinstall == Reinstall::Stale     ? "actions/why_stale"
+                          : a.reinstall == Reinstall::Zbic    ? "actions/why_zbic"
                           : a.reinstall == Reinstall::ToDebug ? "debug/will_debug"
                           : a.reinstall == Reinstall::ToPlain ? "debug/will_plain"
                           : a.reinstall == Reinstall::OtherMod ? "actions/why_other_mod"

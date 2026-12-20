@@ -195,10 +195,9 @@ ZbicScan zbic_scan(IFileSystem& fs, const std::string& exefs) {
     return s;
 }
 
-ZbicNeed zbic_need(const std::array<int, 3>* hos, const std::array<int, 3>* ams, bool zbic_in_exefs) {
+ZbicNeed zbic_need(const std::array<int, 3>* ams, bool zbic_in_exefs) {
     auto mk_ = [](const char* v) { return ZbicNeed{v, std::string("core/zbic/") + v}; };
     if (!zbic_in_exefs) return mk_("not_compressed");
-    if (hos && *hos >= std::array<int, 3>{22, 0, 0}) return mk_("not_needed_hos22");
     if (ams && *ams >= std::array<int, 3>{1, 12, 0}) return mk_("not_needed_ams112");
     return mk_("needed");
 }

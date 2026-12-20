@@ -629,8 +629,9 @@ app::PlanView buildPlan(mk::Env& e, app::OpKind op, const GameCtx& g, const std:
             opt.module = mods.main;
             opt.module_early = mods.early;
             opt.mod = modPath;
-            // Подпрограмма: ZBIC снимается, только если правило велит И её код сжат (у каждой программы свой main).
-            opt.zbic_fix = po.subprogram ? (unpackZbic && mk::zbic_scan(e.fs, exefsRoot()).zbic()) : unpackZbic;
+            // ZBIC снимается, только если правило велит И файлы этой программы сжаты — по самим файлам: страница могла
+            // открыться без прочитанного кода игры, а у каждой программы свой main.
+            opt.zbic_fix = unpackZbic && mk::zbic_scan(e.fs, exefsRoot()).zbic();
             opt.swapped_sdk = !sdkPath.empty() || e.fs.is_file(mk::title_dir_of(kDest, g.tid) + "/exefs/sdk");
             opt.installed_by = "console";
             opt.pipeline_version = mods.pipelineVersion;

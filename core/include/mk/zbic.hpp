@@ -46,17 +46,17 @@ struct ZbicScan {
 // Осмотр папки exefs ПО СОДЕРЖИМОМУ: заголовок каждого файла (zbic_nso.scan).
 ZbicScan zbic_scan(IFileSystem& fs, const std::string& exefs);
 
-// Нужно ли снимать ZBIC (только когда старая Atmosphère его не понимает). Источник правила: ZBIC появился в
-// HOS 22.0.0; Atmosphère распаковывает его с 1.12.0; AMS младше 1.12.0 HOS 22 не загружает
-// (матрица совместимости HOS × Atmosphère). Значит:
-//   нет ZBIC в exefs                       -> "not_compressed"
-//   HOS >= 22.0.0 (тогда AMS >= 1.12.0)    -> "not_needed_hos22"
-//   HOS < 22 (или неизвестна), AMS >= 1.12 -> "not_needed_ams112"
-//   иначе (AMS < 1.12.0 или неизвестна)    -> "needed"
+// Нужно ли снимать ZBIC. Решают два факта: сжат ли файл в exefs игры (zbic_scan, по содержимому) и умеет ли ZBIC
+// Atmosphère. Прошивка в правиле не участвует: игру загружает loader из Atmosphère, а не из прошивки. HOS 22.x
+// работает и с Atmosphère 1.11.x, чей loader распаковывает такой файл обычным zstd и игру не запускает («Unable to
+// start software»); ZBIC он умеет с 1.12.0. Значит:
+//   нет ZBIC в exefs              -> "not_compressed"
+//   AMS >= 1.12.0                 -> "not_needed_ams112"
+//   AMS < 1.12.0 или неизвестна   -> "needed"
 struct ZbicNeed {
     std::string verdict;    // см. выше
     std::string text_key;   // i18n "core/zbic/<verdict>"
 };
-ZbicNeed zbic_need(const std::array<int, 3>* hos, const std::array<int, 3>* ams, bool zbic_in_exefs);
+ZbicNeed zbic_need(const std::array<int, 3>* ams, bool zbic_in_exefs);
 
 }  // namespace mk

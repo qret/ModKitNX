@@ -124,7 +124,11 @@ int main() {
         CHECK(!decideGameActions(s).nothingNeeded, "пробелы sdk — не «ничего не нужно»");
         s.sdkGaps = false;
         s.zbicUnpack = true;
-        CHECK(!decideGameActions(s).nothingNeeded, "ZBIC — не «ничего не нужно»");
+        a = decideGameActions(s);
+        CHECK(!a.nothingNeeded, "ZBIC — не «ничего не нужно»");
+        // Прошивка игре подходит, а Atmosphère ZBIC не умеет (HOS 22.1.0 + AMS 1.11.1): нужна установка без подмены sdk.
+        CHECK(a.install && !a.installModOnly && !a.installSwapOnly && !a.alsoSwaps && !a.sdkSwap,
+              "ZBIC при подходящей прошивке — «Установить» без подмены sdk");
         s.zbicUnpack = false;
         s.swapNotNeeded = false;
         CHECK(!decideGameActions(s).nothingNeeded, "подмена нужна — не «ничего не нужно»");
@@ -167,7 +171,13 @@ int main() {
         s.receiptStale = true;
         s.debugChosen = true;
         CHECK(decideGameActions(s).reinstall == Reinstall::Stale, "устарело — первая причина");
+        s.zbicLeft = true;
+        CHECK(decideGameActions(s).reinstall == Reinstall::Stale, "устарело важнее оставшегося ZBIC");
         s.receiptStale = false;
+        s.partialInstall = true;
+        CHECK(decideGameActions(s).reinstall == Reinstall::Zbic, "модуль стоит, ZBIC не снят — «Переустановить»");
+        s.partialInstall = false;
+        s.zbicLeft = false;
         CHECK(decideGameActions(s).reinstall == Reinstall::ToDebug, "флажок отладки включён — ToDebug");
         s.debugChosen = false;
         s.debugInstalled = true;
@@ -331,18 +341,18 @@ int main() {
         // не добавляют шага подтверждения и не меняют кнопки сверх правила Р-40 («Подменить sdk» только без пробелов;
         // при одних пробелах «Установить» = только подмена, кроме отладочной). Сторож: новое поле во входе или в ответе
         // (например «подтвердить пробелы» или «пробел rtld») ломает сборку здесь — его надо сверить с Р-44.
-        [[maybe_unused]] auto [i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11, i12, i13, i14, i15, i16, i17, i18, i19] =
+        [[maybe_unused]] auto [i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11, i12, i13, i14, i15, i16, i17, i18, i19, i20] =
             GameActionsInput{};
         [[maybe_unused]] auto [o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14] = mk::app::GameActions{};
-        // Перебор всех 2^18 входов (кроме sdkGaps): с пробелами против того же входа без пробелов.
+        // Перебор всех 2^19 входов (кроме sdkGaps): с пробелами против того же входа без пробелов.
         int combos = 0, bad = 0;
-        for (unsigned m = 0; m < (1u << 18); ++m) {
+        for (unsigned m = 0; m < (1u << 19); ++m) {
             GameActionsInput s;
-            bool* f[18] = {&s.moduleInstalled, &s.receiptStale, &s.debugInstalled, &s.debugChosen, &s.modChosen,
+            bool* f[19] = {&s.moduleInstalled, &s.receiptStale, &s.debugInstalled, &s.debugChosen, &s.modChosen,
                            &s.modDiffers, &s.sdkChosen, &s.sdkDiffers, &s.swapPresent, &s.swapOurs, &s.moduleHasWork,
                            &s.swapNotNeeded, &s.zbicUnpack, &s.diagReport, &s.crashReport, &s.partialInstall,
-                           &s.othersInstalled, &s.programsNotChecked};
-            for (int k = 0; k < 18; ++k) *f[k] = (m >> k) & 1u;
+                           &s.othersInstalled, &s.programsNotChecked, &s.zbicLeft};
+            for (int k = 0; k < 19; ++k) *f[k] = (m >> k) & 1u;
             s.sdkGaps = false;
             const auto b = decideGameActions(s);
             s.sdkGaps = true;
@@ -364,7 +374,7 @@ int main() {
             ++combos;
             if (!ok && ++bad <= 3) std::fprintf(stderr, "Р-44: вход 0x%05x — пробелы изменили кнопки сверх Р-40\n", m);
         }
-        CHECK(combos == (1 << 18) && bad == 0, "Р-44: пробелы sdk не меняют кнопки сверх Р-40 (все входы)");
+        CHECK(combos == (1 << 19) && bad == 0, "Р-44: пробелы sdk не меняют кнопки сверх Р-40 (все входы)");
         // Сильные пробелы, в том числе зовущиеся rtld (без них игра не запустится), для правила кнопок — тот же sdkGaps:
         // «Установить» есть и выполняется сразу, отдельного шага нет.
         GameActionsInput s;

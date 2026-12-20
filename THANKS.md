@@ -8,7 +8,8 @@ ModKitNX would not exist in this form without **[TorrentShopNX](https://github.c
 **Lunya (Луня) — [Langegen](https://github.com/Langegen)** (GPL-3.0). ModKitNX learned from it and adapted:
 
 - the list of installed games through `ns` and `ncm`, title/version/icon from NACP;
-- unpacking the compressed NACP title table of SDK 20+ games (`nacp_text.cpp`) — without it new games show garbage names;
+- the format of the compressed NACP title table of SDK 20+ games (TorrentShopNX `nacp_text.cpp`; ModKitNX unpacks it with its own
+  code in `core/src/nacp.cpp`) — without it new games show garbage names;
 - reading the game's SDK version (`sdk_addon_version`, offset 0x21C) from the Program NCA header, with the header key
   derived through `spl` — no `prod.keys` needed;
 - detecting mods already installed in `atmosphere/contents/<TID>`, mod layout heuristics;
@@ -89,7 +90,8 @@ ModKitNX is not affiliated with Nintendo or with any of the projects above.
 (GPL-3.0) ModKitNX в таком виде не было бы. Оттуда взяты и переделаны:
 
 - список установленных игр через `ns` и `ncm`, название, версия и иконка из NACP;
-- распаковка сжатой таблицы названий NACP у игр SDK 20+ (`nacp_text.cpp`) — без неё у новых игр «мусор» вместо названий;
+- формат сжатой таблицы названий NACP у игр SDK 20+ (`nacp_text.cpp` TorrentShopNX; распаковывает ModKitNX своим кодом в
+  `core/src/nacp.cpp`) — без неё у новых игр «мусор» вместо названий;
 - чтение версии SDK игры (`sdk_addon_version`, смещение 0x21C) из заголовка Program NCA ключом, который выводит `spl`, —
   без `prod.keys`;
 - поиск модов, уже установленных в `atmosphere/contents/<TID>`, разбор раскладки мода;

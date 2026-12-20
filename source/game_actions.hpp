@@ -15,7 +15,7 @@
 //     удаление по квитанции (подмена в ней), стоит только наша подмена — снятие подмены (uninstallSwapOnly).
 //     Нужна снова одна подмена — ставится заново. Чужую подмену не трогаем.
 //   - Модуль не установлен — «Установить». Установлен — «Удалить установленное» (опасная), а «Переустановить» —
-//     только при причине: установка устарела, вид сборки (обычная / отладочная) не совпадает с флажком, выбран
+//     только при причине: установка устарела, осталось сжатие ZBIC (Atmosphère его не умеет), вид сборки (обычная / отладочная) не совпадает с флажком, выбран
 //     другой мод или другая sdk, чем в установке.
 //   - Игре ничего не нужно: sdk игры не новее прошивки (подмена не нужна), ZBIC снимать не нужно, модулю нечего
 //     исправлять из каталога и нет пробелов sdk, которые требуют модуля. Тогда, пока модуль не установлен и наша
@@ -57,9 +57,10 @@ struct GameActionsInput {
     bool partialInstall = false;    // игра из нескольких программ: подмена стоит не во всех нужных программах
     bool othersInstalled = false;   // наша квитанция есть в папке другой программы этой игры
     bool programsNotChecked = false;  // код части программ игры не прочитан: их ZBIC и импорты не известны
+    bool zbicLeft = false;          // код игры прочитан: сжатие ZBIC есть, Atmosphère его не умеет, и оно не снято
 };
 
-enum class Reinstall { None, Stale, ToDebug, ToPlain, OtherMod, OtherSdk, Partial };
+enum class Reinstall { None, Stale, Zbic, ToDebug, ToPlain, OtherMod, OtherSdk, Partial };
 
 struct GameActions {
     bool install = false;           // «Установить»
@@ -126,6 +127,7 @@ inline GameActions decideGameActions(const GameActionsInput& in) {
     } else {
         a.uninstall = true;
         if (s.receiptStale) a.reinstall = Reinstall::Stale;
+        else if (s.zbicLeft) a.reinstall = Reinstall::Zbic;   // без снятия игра не запустится
         else if (s.partialInstall) a.reinstall = Reinstall::Partial;
         else if (s.debugChosen && !s.debugInstalled) a.reinstall = Reinstall::ToDebug;
         else if (!s.debugChosen && s.debugInstalled) a.reinstall = Reinstall::ToPlain;

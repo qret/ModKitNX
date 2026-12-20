@@ -11,7 +11,7 @@
 |---|---|
 | `core.hpp` | `Bytes`, `Error`, `IFileSystem` (read/list/write атомарно/copy; поверх существующего — только явные `write_file_replace`/`copy_file_replace`; rename/remove_file/remove_empty_dir), `IHash`, `IClock`, `Env`, `soft_hash()` |
 | `nso.hpp` | заголовок NSO0, сегменты (LZ4/ZBIC), `NsoImage` (символы, `module_name`, `mw_version`) |
-| `zbic.hpp` | `zbic_scan` (по содержимому), `zbic_rebuild` (несжатый NSO как `zbic_nso.rebuild`), `zbic_check` (13 проверок), `zbic_need` (нужно ли снимать: HOS/AMS) |
+| `zbic.hpp` | `zbic_scan` (по содержимому), `zbic_rebuild` (несжатый NSO как `zbic_nso.rebuild`), `zbic_check` (13 проверок), `zbic_need` (нужно ли снимать: есть ли ZBIC и версия AMS) |
 | `npdm.hpp` | `make_game_npdm` (SdCard + svc 0x74/0x75), `make_mod_npdm` (as-is/merged), `Npdm` |
 | `mod.hpp` | `find_mod_tree`, `analyze_mod` (romfs → files/, модуль мода, npdm мода, IPS, прочее) |
 | `install.hpp` | `plan_install` (вкл. `swap_sdk`, `diag`, `diag_gfx`; строка плана «отладочный модуль заменится обычным» и обратно), `module_variant`, `plan_zbic_only`, `inspect_installed`, `installed_matches_game` («игра обновилась после установки»), `plan_uninstall`, `classify_nso` |

@@ -137,11 +137,10 @@ target_link_options(${PROJECT_NAME} PRIVATE -Wl,--gc-sections)
 
 find_package(PkgConfig REQUIRED)
 set(PKG_CONFIG_USE_STATIC_LIBS ON)
-pkg_check_modules(ZLIB_PC REQUIRED IMPORTED_TARGET zlib)   # NACP title table DEFLATE (SDK 20+)
 # App update from GitHub releases (R-24): curl from devkitPro portlibs, TLS through the console's ssl service.
 pkg_check_modules(CURL_PC REQUIRED IMPORTED_TARGET libcurl)
 target_compile_definitions(${PROJECT_NAME} PRIVATE MK_HAVE_CURL=1)
-target_link_libraries(${PROJECT_NAME} PRIVATE borealis PkgConfig::CURL_PC PkgConfig::ZLIB_PC ${APP_LIBS} ${APP_PLATFORM_LIB})
+target_link_libraries(${PROJECT_NAME} PRIVATE borealis PkgConfig::CURL_PC ${APP_LIBS} ${APP_PLATFORM_LIB})
 
 # ---------------------------------------------------------------- загрузчик ярлыка на домашнем экране (Р-43)
 # hbl/ — nx-hbloader в варианте sphaira (ISC, hbl/nx-hbloader.LICENSE.md; откуда и какой коммит — hbl/SOURCE.md),

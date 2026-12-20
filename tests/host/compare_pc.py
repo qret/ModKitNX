@@ -17,6 +17,13 @@ compare_pc.py — сверка ядра ModKitNX (core_cli) с эталонно�
   MK_WORK       рабочая папка (временная, вне репо)
   MK_CLI        путь к core_cli ВНУТРИ WSL (по умолчанию /tmp/mkbuild/core_cli)
   MK_WSL        дистрибутив WSL (по умолчанию Ubuntu)
+  MK_JOBS       число потоков (ключ --jobs; по умолчанию — число логических процессоров; 1 — последовательно)
+
+Параллельность: независимые случаи (установки, прогноз по каждой паре игра × sdk, classify по файлу, …) идут в
+пуле потоков — тяжёлая работа в них внешняя (эталон на Python и core_cli в WSL). У каждого случая свои папки,
+у каждой установки эталоном — своя копия эталона (install.py пишет в свой out/install-<TID>). Зависимые шаги
+(снятие после установки, «устаревание» после WD) ждут своих. Вывод и итог собираются и печатаются в исходном
+порядке — тот же, что при --jobs 1 (тогда всё идёт в главном потоке, как раньше).
 
 Что сравнивается: деревья раскладки (пути + sha256, .bak-<время> нормализуется),
 квитанция ТЕКСТОМ (время подставляется из квитанции эталона, mod.source — путь в разных ОС),
@@ -39,8 +46,10 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 import zlib
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 for _s in (sys.stdout, sys.stderr):
@@ -51,12 +60,72 @@ for _s in (sys.stdout, sys.stderr):
 
 RESULTS = []          # (ok, имя, подробность)
 MIN_CHECKS = 40       # затвор нуля
+_TLS = threading.local()   # .seg — буфер участка, который выполняет этот поток (None — печать сразу)
+
+
+class Segment:
+    """Буфер одного участка сверки: строки вывода и итоги проверок до печати в исходном порядке."""
+
+    def __init__(self):
+        self.lines = []
+        self.results = []
+
+
+def say(line):
+    seg = getattr(_TLS, "seg", None)
+    if seg is None:
+        print(line, flush=True)
+    else:
+        seg.lines.append(line)
 
 
 def check(ok, name, detail=""):
-    RESULTS.append((bool(ok), name, detail))
-    print(("  ДА  " if ok else "  НЕТ ") + name + (("  — " + detail) if detail and not ok else ""), flush=True)
+    seg = getattr(_TLS, "seg", None)
+    (RESULTS if seg is None else seg.results).append((bool(ok), name, detail))
+    say(("  ДА  " if ok else "  НЕТ ") + name + (("  — " + detail) if detail and not ok else ""))
     return ok
+
+
+class Runner:
+    """Участки сверки в пуле потоков; вывод — в порядке добавления. jobs=1 — участок выполняется сразу в главном
+    потоке и печатает без буфера (как последовательная версия). Участок может ждать результат участка, добавленного
+    РАНЬШЕ (fut.result()): очередь пула — FIFO, такой участок уже взят потоком или готов, взаимной блокировки нет."""
+
+    def __init__(self, jobs):
+        self.pool = ThreadPoolExecutor(max_workers=jobs) if jobs > 1 else None
+        self.order = []
+
+    def add(self, fn, *args, **kw):
+        if self.pool is None:
+            fut = Future()
+            fut.set_result(fn(*args, **kw))   # исключение — сразу, как раньше
+            return fut
+        seg = Segment()
+
+        def run():
+            _TLS.seg = seg
+            try:
+                return fn(*args, **kw)
+            finally:
+                _TLS.seg = None
+        fut = self.pool.submit(run)
+        self.order.append((seg, fut))
+        return fut
+
+    def drain(self):
+        """Ждёт участки по порядку и печатает их вывод; исключение участка — после его вывода, как раньше."""
+        try:
+            for seg, fut in self.order:
+                exc = fut.exception()
+                for line in seg.lines:
+                    print(line, flush=True)
+                RESULTS.extend(seg.results)
+                if exc is not None:
+                    raise exc
+        finally:
+            self.order = []
+            if self.pool is not None:
+                self.pool.shutdown(wait=True, cancel_futures=True)
 
 
 def sha(p):
@@ -174,10 +243,15 @@ class Env:
         self.cli = a.cli
         self.wsl = a.wsl
         self.run.mkdir(parents=True)
-        self.pipe = self.run / "pipeline"
-        ign = shutil.ignore_patterns("dist", "out", "out-diag", "game-exefs*", "__pycache__", "*.removed-*")
-        shutil.copytree(self.pipe_src, self.pipe, ignore=ign)
+        self.pipe = self.copy_pipeline(self.run / "pipeline")
         self.py = sys.executable
+
+    def copy_pipeline(self, dest):
+        """Копия эталона (без dist/out/игр) — своя у каждой установки эталоном: install.py --apply пишет в
+        <копия>/out/install-<TID>, у параллельных случаев с одной игрой эта папка была бы общей."""
+        ign = shutil.ignore_patterns("dist", "out", "out-diag", "game-exefs*", "__pycache__", "*.removed-*")
+        shutil.copytree(self.pipe_src, dest, ignore=ign)
+        return dest
 
     @staticmethod
     def wslpath(p):
@@ -198,14 +272,17 @@ class Env:
             j = {"error": "NOT_JSON", "message": out[-2000:] + r.stderr.decode("utf-8", "replace")[-2000:]}
         return r.returncode, j, time.time() - t0
 
-    def pc(self, script, *args):
-        env = dict(os.environ, PYTHONIOENCODING="utf-8")
-        r = subprocess.run([self.py, str(self.pipe / script)] + [str(x) for x in args],
-                           capture_output=True, cwd=str(self.pipe), env=env)
+    def pc(self, script, *args, pipe=None):
+        # без __pycache__: копию эталона читают параллельные процессы, пусть никто в неё не пишет
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
+        pipe = pipe or self.pipe
+        r = subprocess.run([self.py, str(pipe / script)] + [str(x) for x in args],
+                           capture_output=True, cwd=str(pipe), env=env)
         return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
 
 
 def load_pipeline_module(env, name, rel):
+    sys.dont_write_bytecode = True   # копия эталона общая для потоков — без __pycache__
     sys.path.insert(0, str(env.pipe))
     spec = importlib.util.spec_from_file_location(name, env.pipe / rel)
     m = importlib.util.module_from_spec(spec)
@@ -217,7 +294,8 @@ def load_pipeline_module(env, name, rel):
 
 def install_case(env, name, exefs, flags, core_flags=None, pre=None, seq=None, module="autofix"):
     """Один случай: те же шаги в эталоне и в ядре в разные назначения, затем сверка."""
-    print("== " + name, flush=True)
+    say("== " + name)
+    pipe = env.copy_pipeline(env.run / "pipelines" / name)   # своя копия: out/install-<TID> не общий
     base = env.run / "cases" / name
     pc_dest, core_dest, cons_dest = base / "pc", base / "core", base / "console"
     for d in (pc_dest, core_dest, cons_dest):
@@ -232,7 +310,7 @@ def install_case(env, name, exefs, flags, core_flags=None, pre=None, seq=None, m
         mod_main = env.modules / (module + kind if kind else module) / "subsdk"
         mod_early = env.modules / ("autofix" + kind + "-earlyfs") / "subsdk"
         modargs = [] if "--zbic-only" in st else ["--module", mod_early if "--mod" in st else mod_main, "--no-build"]
-        rc, out = env.pc("install.py", "--exefs", exefs, "--dest", pc_dest, *modargs, "--apply", *st)
+        rc, out = env.pc("install.py", "--exefs", exefs, "--dest", pc_dest, *modargs, "--apply", *st, pipe=pipe)
         if not check(rc == 0, "%s: эталон install.py шаг %d отработал" % (name, i + 1), out[-800:]):
             return None
         rec = json.loads((next(pc_dest.glob("atmosphere/contents/*/nxredirect.json"))).read_text(encoding="utf-8"))
@@ -320,27 +398,33 @@ def strip_keys(d, keys):
     return {k: v for k, v in d.items() if k not in keys}
 
 
-def stubdiff_cases(env):
-    print("== stubdiff: прогноз / детектор / профиль", flush=True)
+def stubdiff_cases(env, R):
+    """Участки: заголовок; прогноз по каждой паре игра × sdk; профиль; детектор; затвор нуля детектора."""
     sdks = {}
     for f in sorted(env.sdk.iterdir()):
         m = re.search(r"nnSdk-(\d+)_(\d+)_(\d+)", f.name)
         if f.is_file() and m:
             sdks["%s.%s.%s" % m.groups()] = f
-    # Нужны 19.3.13, 20.5.17, 22.2.0 (на них случаи детектора и профиля); остальные nnSdk папки — тоже в прогноз.
-    check({"19.3.13", "20.5.17", "22.2.0"} <= set(sdks),
-          "найдены nnSdk для прогноза (%d; нужны 19.3.13, 20.5.17, 22.2.0): " % len(sdks) + ", ".join(sorted(sdks)))
-    for g in ("WD-patch", "SIN-patch", "TOTK-patch"):
+
+    def head():
+        say("== stubdiff: прогноз / детектор / профиль")
+        # Нужны 19.3.13, 20.5.17, 22.2.0 (на них случаи детектора и профиля); остальные nnSdk папки — тоже в прогноз.
+        check({"19.3.13", "20.5.17", "22.2.0"} <= set(sdks),
+              "найдены nnSdk для прогноза (%d; нужны 19.3.13, 20.5.17, 22.2.0): " % len(sdks) + ", ".join(sorted(sdks)))
+
+    def forecast(g, v, f):
         ex = env.games / g
-        for v, f in sorted(sdks.items()):
-            rc, out = env.pc("scripts/stubdiff.py", "--forecast", "--sdk", f, "--game-exefs", ex, "--json")
-            pa = json.loads(out) if rc == 0 else None
-            rc2, pb, _ = env.cli_run("forecast", "--sdk", f, "--game-exefs", ex)
-            if pb and isinstance(pb.get("fixes"), dict):
-                # записи сверх эталона (CATALOG_EXTRA_IDS) эталон не знает — в сверку прогноза не входят
-                pb = dict(pb, fixes={k: v for k, v in pb["fixes"].items() if k not in CATALOG_EXTRA_IDS})
-            check(pa is not None and pb and strip_keys(pa, {"sdk"}) == strip_keys(pb, {"sdk"}),
-                  "прогноз %s + %s: ядро == stubdiff.py" % (g, v), "эталон %s / ядро %s" % (pa, pb))
+        rc, out = env.pc("scripts/stubdiff.py", "--forecast", "--sdk", f, "--game-exefs", ex, "--json")
+        pa = json.loads(out) if rc == 0 else None
+        rc2, pb, _ = env.cli_run("forecast", "--sdk", f, "--game-exefs", ex)
+        if pb and isinstance(pb.get("fixes"), dict):
+            # записи сверх эталона (CATALOG_EXTRA_IDS) эталон не знает — в сверку прогноза не входят
+            pb = dict(pb, fixes={k: v for k, v in pb["fixes"].items() if k not in CATALOG_EXTRA_IDS})
+        check(pa is not None and pb and strip_keys(pa, {"sdk"}) == strip_keys(pb, {"sdk"}),
+              "прогноз %s + %s: ядро == stubdiff.py" % (g, v), "эталон %s / ядро %s" % (pa, pb))
+
+    def profile(g):
+        ex = env.games / g
         cn = env.games / (g + ".cnmt")
         args = ["--cnmt", cn] if cn.is_file() else []
         rc, out = env.pc("scripts/stubdiff.py", "--profile", "--game-exefs", ex, "--json", *args)
@@ -348,8 +432,8 @@ def stubdiff_cases(env):
         rc2, pb, _ = env.cli_run("profile", "--game-exefs", ex, *args)
         check(pa is not None and pb and strip_keys(pa, {"exefs"}) == strip_keys(pb, {"exefs"}),
               "профиль %s: ядро == stubdiff.py" % g, "эталон %s / ядро %s" % (pa, pb))
-    old = sdks.get("19.3.13")
-    for g in ("WD-patch", "SIN-patch"):
+
+    def detect(g, old):
         ex = env.games / g
         rc, out = env.pc("scripts/stubdiff.py", "--old", old, "--new", ex / "sdk", "--game-exefs", ex, "--json")
         pa = json.loads(out) if out.strip().startswith("{") else {}
@@ -357,32 +441,51 @@ def stubdiff_cases(env):
         keys = {"old", "new", "exefs"}
         check(pb is not None and strip_keys(pa, keys) == strip_keys(pb, keys) and rc == rc2,
               "детектор %s 19.3.13 -> родная: ядро == stubdiff.py (код %d)" % (g, rc), "эталон %s / ядро %s" % (pa, pb))
-    # затвор нуля детектора: та же библиотека против себя — находок нет
-    rc2, pb, _ = env.cli_run("detect", "--old", sdks["22.2.0"], "--new", sdks["22.2.0"], "--game-exefs", env.games / "WD-patch")
-    check(pb and not pb["found"], "детектор: 22.2.0 против самой себя — находок нет")
+
+    def detect_self():
+        # затвор нуля детектора: та же библиотека против себя — находок нет
+        rc2, pb, _ = env.cli_run("detect", "--old", sdks["22.2.0"], "--new", sdks["22.2.0"],
+                                 "--game-exefs", env.games / "WD-patch")
+        check(pb and not pb["found"], "детектор: 22.2.0 против самой себя — находок нет")
+
+    R.add(head)
+    for g in ("WD-patch", "SIN-patch", "TOTK-patch"):
+        for v, f in sorted(sdks.items()):
+            R.add(forecast, g, v, f)
+        R.add(profile, g)
+    for g in ("WD-patch", "SIN-patch"):
+        R.add(detect, g, sdks.get("19.3.13"))
+    R.add(detect_self)
 
 
 # ------------------------------------------------------------------ classify
 
-def classify_cases(env):
-    print("== classify_nso: ядро против эталона", flush=True)
-    nb = load_pipeline_module(env, "nxr_build_cmp", "nxr_build.py")
+def classify_cases(env, R):
+    """Участки: заголовок (и загрузка эталонного nxr_build) и по одному на файл."""
+    holder = {}
+
+    def head():
+        say("== classify_nso: ядро против эталона")
+        holder["nb"] = load_pipeline_module(env, "nxr_build_cmp", "nxr_build.py")
+
+    def one(p, f_head):
+        f_head.result()
+        a = holder["nb"].classify_nso(p)[0]
+        rc, j, _ = env.cli_run("classify", p)
+        check(j and j.get("class") == a, "classify %s/%s: %s" % (p.parent.name, p.name, a), str(j))
+
+    f_head = R.add(head)
     files = [p for p in sorted(env.modules.rglob("subsdk")) if p.is_file()]
     for g in ("WD-patch", "SIN-patch", "TOTK-patch"):
         files += [p for p in sorted((env.games / g).iterdir()) if p.is_file() and not p.name.endswith(".cnmt")]
-    n = 0
     for p in files:
-        a = nb.classify_nso(p)[0]
-        rc, j, _ = env.cli_run("classify", p)
-        n += 1
-        check(j and j.get("class") == a, "classify %s/%s: %s" % (p.parent.name, p.name, a), str(j))
-    return n
+        R.add(one, p, f_head)
 
 
 # ------------------------------------------------------------------ sdk по содержимому
 
 def sdk_scan_case(env):
-    print("== поиск sdk по содержимому (случайные имена, мусор, дубль)", flush=True)
+    say("== поиск sdk по содержимому (случайные имена, мусор, дубль)")
     rnd = random.Random(20261108)
     a, b = env.run / "sdkscan" / "modkit", env.run / "sdkscan" / "dbi" / "deep" / "er"
     a.mkdir(parents=True)
@@ -429,7 +532,7 @@ def web_parse_nacp(env_web_nca):
 
 
 def nacp_cases(env, web_nca):
-    print("== NACP: ядро против эталона (синтетика, сжатая таблица SDK 20+)", flush=True)
+    say("== NACP: ядро против эталона (синтетика, сжатая таблица SDK 20+)")
     parse = web_parse_nacp(web_nca)
     d = env.run / "nacp"
     d.mkdir()
@@ -472,11 +575,16 @@ def nacp_cases(env, web_nca):
 
 # ------------------------------------------------------------------ ZBIC: замер и негативные пробы
 
-def zbic_cases(env):
-    print("== ZBIC: побайтно с zbic_nso.py, замер, негативные пробы", flush=True)
+def zbic_cases(env, R, installs):
+    """Участки: снятие ZBIC с WD и с SiN (каждое своё), негативы на результате SiN, негативы npdm — после всех
+    установок (`installs` — их участки): берут main.npdm эталона из cases/*/pc, как в последовательном прогоне."""
     d = env.run / "zbic"
     d.mkdir()
-    for g in ("WD-patch", "SIN-patch"):
+
+    def head():
+        say("== ZBIC: побайтно с zbic_nso.py, замер, негативные пробы")
+
+    def rebuild(g):
         src = env.games / g / "main"
         rc, out = env.pc("scripts/zbic_nso.py", "--rebuild", src, "-o", d / (g + "-pc"))
         r = subprocess.run(["wsl", "-d", env.wsl, "--", "/usr/bin/time", "-f", "%M %e", env.cli, "zbic-rebuild",
@@ -485,6 +593,16 @@ def zbic_cases(env):
         check(rc == 0 and r.returncode == 0 and sha(d / (g + "-pc")) == sha(d / (g + "-core")),
               "%s main: несжатый NSO ядра == zbic_nso.py побайтно (%d Б, ядро %s с, пик %d МБ)"
               % (g, (d / (g + "-core")).stat().st_size, tm[1], int(tm[0]) // 1024), out[-300:])
+
+    R.add(head)
+    R.add(rebuild, "WD-patch")
+    f_sin = R.add(rebuild, "SIN-patch")
+    R.add(zbic_negatives, env, d, f_sin)
+    R.add(npdm_negatives, env, d, installs)
+
+
+def zbic_negatives(env, d, f_sin):
+    f_sin.result()   # нужен d/SIN-patch-core
     rc, j, _ = env.cli_run("zbic-scan", env.games / "TOTK-patch")
     check(j and j["ok"] and not j["zbic"], "TOTK-patch: сжатия ZBIC нет (распознано по содержимому)", str(j))
     rc, j, _ = env.cli_run("install", "--exefs", env.games / "TOTK-patch", "--dest", d / "totk-zo", "--zbic-only")
@@ -511,6 +629,11 @@ def zbic_cases(env):
         check(rc != 0 and j["problems"], "негатив: гейт 13 проверок краснеет (%s)" % what, str(j))
     rc, j, _ = env.cli_run("zbic-check", d / "SIN-patch-core", "--orig", env.games / "SIN-patch" / "main")
     check(rc == 0 and j["checks"] == 13 and not j["problems"], "гейт ядра на годном: 13 из 13", str(j))
+
+
+def npdm_negatives(env, d, installs):
+    for f in installs:   # все установки готовы — набор cases/*/pc тот же, что в последовательном прогоне
+        f.result()
     # npdm: бит SdCard уже стоит — эталон отказывает (ровно 2 байта), ядро тоже
     npdm = env.run / "cases"
     pcn = next(npdm.glob("*/pc/atmosphere/contents/*/exefs/main.npdm"), None)
@@ -538,13 +661,16 @@ def main():
     ap.add_argument("--work", default=g("MK_WORK"))
     ap.add_argument("--cli", default=g("MK_CLI", "/tmp/mkbuild/core_cli"))
     ap.add_argument("--wsl", default=g("MK_WSL", "Ubuntu"))
+    ap.add_argument("--jobs", type=int, default=int(g("MK_JOBS") or os.cpu_count() or 1),
+                    help="число потоков (MK_JOBS; по умолчанию — логических процессоров; 1 — последовательно)")
     a = ap.parse_args()
+    a.jobs = max(1, a.jobs)
     need = [k for k in ("pipeline", "modules", "games", "work") if not getattr(a, k)]
     if need:
         print("нет входов: " + ", ".join("--" + k for k in need) + " (или MK_* в среде)")
         return 2
     env = Env(a)
-    print("рабочая папка: " + str(env.run))
+    print("рабочая папка: " + str(env.run) + "; потоков: %d" % a.jobs, flush=True)
     G = env.games
     repo = Path(__file__).resolve().parents[2]
     mine = (repo / "core" / "src" / "nxr_autofix_catalog.h").read_bytes()
@@ -554,112 +680,142 @@ def main():
     check(ok, "каталог автоисправления: ядро = модуль побайтно, записи эталона без изменений, сверх — из списка", why)
     catalog_negatives(mine, module_copy, reference)
 
+    R = Runner(a.jobs)
+    inst = []   # участки установок: негативы npdm ждут их все
+
+    def case(*args, **kw):
+        f = R.add(install_case, env, *args, **kw)
+        inst.append(f)
+        return f
+
     # 1. только снять ZBIC
-    install_case(env, "WD-zbic-only", G / "WD-patch", ["--zbic-only"])
-    install_case(env, "SIN-zbic-only", G / "SIN-patch", ["--zbic-only"])
+    case("WD-zbic-only", G / "WD-patch", ["--zbic-only"])
+    case("SIN-zbic-only", G / "SIN-patch", ["--zbic-only"])
     # 2. установка модуля + npdm + снятие ZBIC
-    r_wd = install_case(env, "WD-install-zbic", G / "WD-patch", ["--zbic-fix"])
-    r_sin = install_case(env, "SIN-install-zbic", G / "SIN-patch", ["--zbic-fix"])
-    r_totk = install_case(env, "TOTK-install", G / "TOTK-patch", [])
+    f_wd = case("WD-install-zbic", G / "WD-patch", ["--zbic-fix"])
+    f_sin = case("SIN-install-zbic", G / "SIN-patch", ["--zbic-fix"])
+    case("TOTK-install", G / "TOTK-patch", [])
     # 3. порядок «сначала ZBIC, потом мод» и повторная установка (обновление, .bak квитанции)
-    install_case(env, "WD-zbic-then-install", G / "WD-patch", None, seq=[["--zbic-only"], []])
-    install_case(env, "SIN-install-twice", G / "SIN-patch", None, seq=[["--zbic-fix"], ["--zbic-fix"]])
+    case("WD-zbic-then-install", G / "WD-patch", None, seq=[["--zbic-only"], []])
+    case("SIN-install-twice", G / "SIN-patch", None, seq=[["--zbic-fix"], ["--zbic-fix"]])
     # 3а. вид сборки: обычная -> отладочная -> обычная — свой модуль перезаписывается начисто,
     # без .bak; квитанция называет diag, diag_gfx, module_variant; own_backups пуст
-    r_kind = install_case(env, "WD-plain-diag-plain", G / "WD-patch", None,
-                          seq=[["--zbic-fix"], ["--zbic-fix", "--diag"], ["--zbic-fix"]])
-    install_case(env, "SIN-diag-gfx-then-plain", G / "SIN-patch", None,
-                 seq=[["--zbic-fix", "--diag", "--diag-gfx"], ["--zbic-fix"]])
-    if r_kind:
-        cons, tid = r_kind
-        rj = json.loads((cons / "atmosphere" / "contents" / tid / "nxredirect.json").read_text(encoding="utf-8"))
-        baks = [q.name for q in cons.rglob("*") if ".bak-" in q.name]
-        check(not baks and rj.get("own_backups") == {} and rj.get("module_variant") == "autofix"
-              and rj.get("diag") is False and rj.get("diag_gfx") is False,
-              "обычная -> отладочная -> обычная: ни одного .bak, own_backups пуст, module_variant=autofix",
-              "bak=%s own_backups=%s variant=%s" % (baks, rj.get("own_backups"), rj.get("module_variant")))
+    f_kind = case("WD-plain-diag-plain", G / "WD-patch", None,
+                  seq=[["--zbic-fix"], ["--zbic-fix", "--diag"], ["--zbic-fix"]])
+    case("SIN-diag-gfx-then-plain", G / "SIN-patch", None,
+         seq=[["--zbic-fix", "--diag", "--diag-gfx"], ["--zbic-fix"]])
 
-    # 4. чужой main в назначении: заменяется с копией .bak, попадает в neighbours
-    def foreign_main(dest):
-        ex = dest / "atmosphere" / "contents" / "01007A2027548000" / "exefs"
-        ex.mkdir(parents=True)
-        (ex / "main").write_bytes(b"foreign main, not ours")
-        (ex / "subsdk7").write_bytes(b"not an nso at all")
-    tid_wd = None
-    if r_wd:
-        tid_wd = r_wd[1]
+    def kind_check():
+        r_kind = f_kind.result()
+        if r_kind:
+            cons, tid = r_kind
+            rj = json.loads((cons / "atmosphere" / "contents" / tid / "nxredirect.json").read_text(encoding="utf-8"))
+            baks = [q.name for q in cons.rglob("*") if ".bak-" in q.name]
+            check(not baks and rj.get("own_backups") == {} and rj.get("module_variant") == "autofix"
+                  and rj.get("diag") is False and rj.get("diag_gfx") is False,
+                  "обычная -> отладочная -> обычная: ни одного .bak, own_backups пуст, module_variant=autofix",
+                  "bak=%s own_backups=%s variant=%s" % (baks, rj.get("own_backups"), rj.get("module_variant")))
+    f_kind_check = R.add(kind_check)
 
-    def foreign_main_wd(dest):
+    # 4. чужой main в назначении: заменяется с копией .bak, попадает в neighbours (TID — из установки WD)
+    def foreign_main_wd(dest, tid_wd):
         ex = dest / "atmosphere" / "contents" / tid_wd / "exefs"
         ex.mkdir(parents=True)
         (ex / "main").write_bytes(b"foreign main, not ours")
         (ex / "readme.txt").write_text("чужой файл", encoding="utf-8")
-    r_wdf = install_case(env, "WD-foreign-main", G / "WD-patch", ["--zbic-fix"], pre=foreign_main_wd) if tid_wd else None
-    # 5. мод целиком (TotK + UltraCam)
-    r_mod = None
-    if env.mod:
-        r_mod = install_case(env, "TOTK-mod-ultracam", G / "TOTK-patch", ["--mod", env.mod])
-    # подмена sdk (--swap-sdk эталона) — формат sdk_swap 1:1, чужой sdk в назначении откладывается
-    r_swap = None
-    if env.sdk and tid_wd:
-        nn19 = next((f for f in sorted(env.sdk.iterdir()) if "nnSdk-19_3_13" in f.name), None)
 
-        def foreign_sdk_wd(dest):
-            ex = dest / "atmosphere" / "contents" / tid_wd / "exefs"
-            ex.mkdir(parents=True)
-            (ex / "sdk").write_bytes(b"someone else's sdk")
+    def foreign_sdk_wd(dest, tid_wd):
+        ex = dest / "atmosphere" / "contents" / tid_wd / "exefs"
+        ex.mkdir(parents=True)
+        (ex / "sdk").write_bytes(b"someone else's sdk")
+
+    def after_wd(name, flags, pre):
+        r_wd = f_wd.result()
+        if not r_wd:
+            return None
+        return install_case(env, name, G / "WD-patch", flags, pre=lambda d: pre(d, r_wd[1]))
+
+    f_wdf = R.add(after_wd, "WD-foreign-main", ["--zbic-fix"], foreign_main_wd)
+    inst.append(f_wdf)
+    # 5. мод целиком (TotK + UltraCam)
+    f_mod = case("TOTK-mod-ultracam", G / "TOTK-patch", ["--mod", env.mod]) if env.mod else None
+    # подмена sdk (--swap-sdk эталона) — формат sdk_swap 1:1, чужой sdk в назначении откладывается
+    f_swap = None
+    if env.sdk:
+        nn19 = next((f for f in sorted(env.sdk.iterdir()) if "nnSdk-19_3_13" in f.name), None)
         if nn19:
-            r_swap = install_case(env, "WD-swap-sdk-foreign", G / "WD-patch", ["--zbic-fix", "--swap-sdk", nn19],
-                                  pre=foreign_sdk_wd)
+            f_swap = R.add(after_wd, "WD-swap-sdk-foreign", ["--zbic-fix", "--swap-sdk", nn19], foreign_sdk_wd)
+            inst.append(f_swap)
     for ex in env.extra:
-        install_case(env, "extra-" + ex.parent.name + "-" + ex.name, ex, [])
+        case("extra-" + ex.parent.name + "-" + ex.name, ex, [])
 
     # игра обновилась после установки — ModuleId нашего main против exefs игры
-    if r_wd:
-        rc, j, _ = env.cli_run("status", "--dest", r_wd[0], "--tid", r_wd[1], "--game-exefs", G / "WD-patch")
-        check(j and j.get("matches_game") is True, "устаревание: установка WD совпадает с exefs WD", str(j)[:300])
-        rc, j, _ = env.cli_run("status", "--dest", r_wd[0], "--tid", r_wd[1], "--game-exefs", G / "SIN-patch")
-        check(j and j.get("matches_game") is False and j.get("stale") == ["main"],
-              "устаревание, негатив: «другая версия игры» (main SiN) — устарело, main", str(j)[:300])
+    def stale():
+        r_wd = f_wd.result()
+        if r_wd:
+            rc, j, _ = env.cli_run("status", "--dest", r_wd[0], "--tid", r_wd[1], "--game-exefs", G / "WD-patch")
+            check(j and j.get("matches_game") is True, "устаревание: установка WD совпадает с exefs WD", str(j)[:300])
+            rc, j, _ = env.cli_run("status", "--dest", r_wd[0], "--tid", r_wd[1], "--game-exefs", G / "SIN-patch")
+            check(j and j.get("matches_game") is False and j.get("stale") == ["main"],
+                  "устаревание, негатив: «другая версия игры» (main SiN) — устарело, main", str(j)[:300])
+    f_stale = R.add(stale)
 
-    # 6. снятие ядром по квитанции (настоящее удаление)
-    print("== снятие по квитанции (ядро)", flush=True)
-    for nm, r in (("WD-install-zbic", r_wd), ("TOTK-mod-ultracam", r_mod), ("WD-plain-diag-plain", r_kind)):
+    # 6. снятие ядром по квитанции (настоящее удаление); каждое — после всего, что читает то же назначение
+    R.add(say, "== снятие по квитанции (ядро)")
+
+    def un_plain(nm, f, *after):
+        r = f.result() if f else None
+        for x in after:
+            x.result()
         if r:
             uninstall_case(env, "снятие " + nm, r[0], r[1], {})
-    if r_swap:
-        tmp = env.run / "pre-swap"
-        tmp.mkdir()
-        foreign_sdk_wd(tmp)
-        uninstall_case(env, "снятие WD-swap-sdk-foreign (чужой sdk возвращается)", r_swap[0], r_swap[1], tree(tmp))
-    if r_wdf:
-        pre_tree = {}
-        tmp = env.run / "pre-foreign"
-        tmp.mkdir()
-        foreign_main_wd(tmp)
-        pre_tree = tree(tmp)
-        uninstall_case(env, "снятие WD-foreign-main (чужой main и readme возвращаются)", r_wdf[0], r_wdf[1], pre_tree)
-    if r_sin:
-        cons, tid = r_sin
-        ex = cons / "atmosphere" / "contents" / tid / "exefs"
+    R.add(un_plain, "WD-install-zbic", f_wd, f_stale)
+    R.add(un_plain, "TOTK-mod-ultracam", f_mod)
+    R.add(un_plain, "WD-plain-diag-plain", f_kind, f_kind_check)
 
-        def modify(dest):
-            (ex / "main").write_bytes(b"changed after install")
-        j = uninstall_case(env, "снятие SIN с изменённым main", cons, tid,
-                           {"atmosphere": "<dir>", "atmosphere/contents": "<dir>",
-                            "atmosphere/contents/" + tid: "<dir>", "atmosphere/contents/" + tid + "/exefs": "<dir>",
-                            "atmosphere/contents/" + tid + "/exefs/main": hashlib.sha256(b"changed after install").hexdigest()},
-                           modify=modify)
-        check(any("изменён" in w for w in (j or {}).get("warnings", [])),
-              "изменённый после установки main не удалён, в плане — предупреждение")
+    def un_swap():
+        r_swap = f_swap.result() if f_swap else None
+        if r_swap:
+            tmp = env.run / "pre-swap"
+            tmp.mkdir()
+            foreign_sdk_wd(tmp, r_swap[1])
+            uninstall_case(env, "снятие WD-swap-sdk-foreign (чужой sdk возвращается)", r_swap[0], r_swap[1], tree(tmp))
+    R.add(un_swap)
+
+    def un_wdf():
+        r_wdf = f_wdf.result()
+        if r_wdf:
+            tmp = env.run / "pre-foreign"
+            tmp.mkdir()
+            foreign_main_wd(tmp, r_wdf[1])
+            uninstall_case(env, "снятие WD-foreign-main (чужой main и readme возвращаются)", r_wdf[0], r_wdf[1], tree(tmp))
+    R.add(un_wdf)
+
+    def un_sin():
+        r_sin = f_sin.result()
+        if r_sin:
+            cons, tid = r_sin
+            ex = cons / "atmosphere" / "contents" / tid / "exefs"
+
+            def modify(dest):
+                (ex / "main").write_bytes(b"changed after install")
+            j = uninstall_case(env, "снятие SIN с изменённым main", cons, tid,
+                               {"atmosphere": "<dir>", "atmosphere/contents": "<dir>",
+                                "atmosphere/contents/" + tid: "<dir>", "atmosphere/contents/" + tid + "/exefs": "<dir>",
+                                "atmosphere/contents/" + tid + "/exefs/main": hashlib.sha256(b"changed after install").hexdigest()},
+                               modify=modify)
+            check(any("изменён" in w for w in (j or {}).get("warnings", [])),
+                  "изменённый после установки main не удалён, в плане — предупреждение")
+    R.add(un_sin)
 
     if env.sdk:
-        stubdiff_cases(env)
-        sdk_scan_case(env)
-    classify_cases(env)
+        stubdiff_cases(env, R)
+        R.add(sdk_scan_case, env)
+    classify_cases(env, R)
     if a.web_nca:
-        nacp_cases(env, a.web_nca)
-    zbic_cases(env)
+        R.add(nacp_cases, env, a.web_nca)
+    zbic_cases(env, R, inst)
+    R.drain()
 
     ok = sum(1 for r in RESULTS if r[0])
     bad = [r for r in RESULTS if not r[0]]

@@ -349,13 +349,18 @@ static void test_names_versions() {
 
 static void test_rules() {
     using V = std::array<int, 3>;
-    V h19{19, 0, 1}, h22{22, 1, 0}, a111{1, 11, 1}, a112{1, 12, 0};
-    CHECK(zbic_need(&h19, &a111, false).verdict == "not_compressed", "ZBIC: нет сжатия");
-    CHECK(zbic_need(&h22, nullptr, true).verdict == "not_needed_hos22", "ZBIC: HOS 22 -> не нужно");
-    CHECK(zbic_need(&h19, &a112, true).verdict == "not_needed_ams112", "ZBIC: HOS 19 + AMS 1.12.0 -> не нужно");
-    CHECK(zbic_need(&h19, &a111, true).verdict == "needed", "ZBIC: HOS 19 + AMS 1.11.1 -> нужно");
-    CHECK(zbic_need(&h19, nullptr, true).verdict == "needed", "ZBIC: AMS неизвестна -> нужно");
-    CHECK(zbic_need(nullptr, nullptr, true).text_key == "core/zbic/needed", "ZBIC: ключ текста");
+    V a110{1, 11, 0}, a111{1, 11, 1}, a112{1, 12, 0}, a1112{1, 11, 2}, a1123{1, 12, 3}, a200{2, 0, 0};
+    CHECK(zbic_need(&a111, false).verdict == "not_compressed", "ZBIC: нет сжатия, AMS 1.11.1");
+    CHECK(zbic_need(nullptr, false).verdict == "not_compressed", "ZBIC: нет сжатия, AMS неизвестна");
+    // HOS 22.1.0 работает с Atmosphère 1.11.1, а её loader ZBIC не умеет: прошивка снятие не отменяет.
+    CHECK(zbic_need(&a110, true).verdict == "needed", "ZBIC: AMS 1.11.0 -> нужно");
+    CHECK(zbic_need(&a111, true).verdict == "needed", "ZBIC: AMS 1.11.1 -> нужно");
+    CHECK(zbic_need(&a1112, true).verdict == "needed", "ZBIC: AMS 1.11.2 -> нужно");
+    CHECK(zbic_need(&a112, true).verdict == "not_needed_ams112", "ZBIC: AMS 1.12.0 -> не нужно");
+    CHECK(zbic_need(&a1123, true).verdict == "not_needed_ams112", "ZBIC: AMS 1.12.3 -> не нужно");
+    CHECK(zbic_need(&a200, true).verdict == "not_needed_ams112", "ZBIC: AMS 2.0.0 -> не нужно");
+    CHECK(zbic_need(nullptr, true).verdict == "needed", "ZBIC: AMS неизвестна -> нужно");
+    CHECK(zbic_need(nullptr, true).text_key == "core/zbic/needed", "ZBIC: ключ текста");
 
     SdkStatusInput in;
     in.firmware = V{19, 0, 1};

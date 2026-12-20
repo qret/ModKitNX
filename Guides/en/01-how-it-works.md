@@ -5,8 +5,8 @@
 ## What it does
 
 - **Unpacks ZBIC.** Games built for firmware 22 pack their main file in a new format that older Atmosphère cannot
-  open. ModKitNX unpacks it once. On firmware 22+ or Atmosphère 1.12+ the system reads ZBIC itself, and the app leaves
-  it alone.
+  open. ModKitNX unpacks it once. What matters is the Atmosphère version, not the firmware: Atmosphère 1.12 and newer
+  read ZBIC themselves, and the app leaves it alone.
 - **Swaps the game's sdk** — the set of system libraries inside the game — for one that fits your firmware. Dump it
   from your own console, or press **Find sdk in other games**: the app takes a suitable one from the games you have
   installed. Nothing is downloaded.
