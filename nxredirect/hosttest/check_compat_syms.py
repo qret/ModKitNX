@@ -46,6 +46,7 @@ SYM_LDN = "_ZN2nn3ldn11SetProtocolENS0_8ProtocolE"
 SYM_NVRM = "NvRmMemQueryHandleParams"
 SYM_NIFM = "_ZN2nn4nifm22GetNetworkAccessStatusEv"
 SYM_PREPO = "_ZN2nn5prepo10PlayReportD1Ev"
+SYM_VI = "_ZN2nn2vi32GetDefaultDisplayPanelIdentifierEPNS0_15PanelIdentifierE"
 
 EXPECT = {
     "none": (False, False),
@@ -72,7 +73,7 @@ def inspect(path):
     n = nso_min.NSO(str(path))
     found = {}
     for i, nm, info, other, shndx, val, size in n.syms():
-        if nm in (SYM_HASH, SYM_LDN, SYM_NVRM, SYM_NIFM, SYM_PREPO):
+        if nm in (SYM_HASH, SYM_LDN, SYM_NVRM, SYM_NIFM, SYM_PREPO, SYM_VI):
             found[nm] = {"bind": info >> 4, "type": info & 0xF, "other": other,
                          "shndx": shndx, "value": val, "size": size}
     return {"found": found, "imports": sorted(n.imports().keys()),
@@ -86,7 +87,7 @@ def check(path, expect, quiet=False, nvrm=False):
     bad = []
     want_nifm = want_hash and want_ldn   # полный набор автоисправления
     for sym, want in ((SYM_HASH, want_hash), (SYM_LDN, want_ldn), (SYM_NVRM, bool(nvrm)),
-                      (SYM_NIFM, want_nifm), (SYM_PREPO, want_nifm)):
+                      (SYM_NIFM, want_nifm), (SYM_PREPO, want_nifm), (SYM_VI, want_nifm)):
         got = info["found"].get(sym)
         if want and got is None:
             bad.append("нет символа %s, а он должен быть" % sym)
@@ -159,7 +160,7 @@ def self_test_nvrm(yes, no):
     for path, want in ((yes, True), (no, False)):
         mine = check(path, "both" if want else "none", quiet=True, nvrm=want)
         mine = [b for b in mine if SYM_HASH not in b and SYM_LDN not in b and SYM_NIFM not in b
-                and SYM_PREPO not in b]
+                and SYM_PREPO not in b and SYM_VI not in b]
         other = check(path, "both" if want else "none", quiet=True, nvrm=not want)
         other = [b for b in other if SYM_NVRM in b]
         say("   %s: своё ожидание (nvrm=%s) %s, чужое %s"

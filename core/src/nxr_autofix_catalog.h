@@ -100,3 +100,17 @@ NXR_FIX(nifm_access_status, "_ZN2nn4nifm22GetNetworkAccessStatusEv", MISSING, AN
 NXR_FIX(prepo_report_dtor, "_ZN2nn5prepo10PlayReportD1Ev", MISSING, OWN,
         "3.8.0…20.5.17: нет; 20.5.22, 21.4.4, 21.4.7, 22.2.0, 22.2.5: есть (D1 = D2, тело ret)",
         "пустое тело, как 20.5.22: деструктор ничего не освобождает; в sdk тело настоящее — прокси")
+
+/*
+ * nn::vi::GetDefaultDisplayPanelIdentifier(nn::vi::PanelIdentifier*) —
+ * Rhythm Heaven Groove (библиотеки SDK 21.4.0) зовёт её из main
+ * (main+0xa9a4, до окна): в sdk 20.5.17 и 20.5.28 символа нет (проверено по
+ * .dynsym), без нас rtld оставил бы ноль — падение PC = 0. PanelIdentifier —
+ * 0x18 байт: u32 kind в начале, при kind >= 2 ещё 0x14 байт; kind 0 игра
+ * читает как «данных о панели нет» и работает с нулями. Своя — нулевой
+ * идентификатор и успех.
+ */
+NXR_FIX(vi_default_panel, "_ZN2nn2vi32GetDefaultDisplayPanelIdentifierEPNS0_15PanelIdentifierE",
+        MISSING, ANY,
+        "20.5.17, 20.5.28: нет; 21.4.0: есть",
+        "нулевой PanelIdentifier (0x18 байт, kind 0) и успех nn::Result: игра читает нули")

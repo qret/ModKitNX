@@ -270,4 +270,32 @@ void nxr_compat_prepo_report_dtor(void* self) {
     }
 }
 
+/* ------------------------------- nn::vi::GetDefaultDisplayPanelIdentifier */
+/*
+ * Своя — нулевой PanelIdentifier (0x18 байт) и успех (nn::Result 0).
+ * Включается, только когда в sdk символа НЕТ (20.5.17, 20.5.28: Rhythm Heaven
+ * Groove, библиотеки SDK 21.4.0, зовёт её из main до окна; без нас rtld
+ * оставил бы ноль — падение PC = 0). PanelIdentifier у игры — 0x18 байт:
+ * u32 kind в начале, при kind >= 2 ещё 0x14 байт; kind 0 игра читает как
+ * «данных о панели нет» и сама берёт нули. Есть в sdk (21.4.0+) — вызов
+ * уходит в неё.
+ */
+extern "C" __attribute__((visibility("default"), used, noinline))
+std::uint32_t nxr_compat_vi_default_panel(void* out)
+    asm("_ZN2nn2vi32GetDefaultDisplayPanelIdentifierEPNS0_15PanelIdentifierE");
+
+std::uint32_t nxr_compat_vi_default_panel(void* out) {
+    using namespace nxr::autofix;
+    const Resolution r = Resolve(FixViDefaultPanel);
+    NoteCall(FixViDefaultPanel);
+    if (r.choice == Choice::Proxy && r.target != 0) {
+        using Fn = std::uint32_t (*)(void*);
+        return reinterpret_cast<Fn>(static_cast<std::uintptr_t>(r.target))(out);
+    }
+    if (out != nullptr) {
+        __builtin_memset(out, 0, 0x18);
+    }
+    return 0;   /* nn::ResultSuccess */
+}
+
 #endif  /* NXR_NO_AUTOFIX */
